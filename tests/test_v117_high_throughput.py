@@ -507,7 +507,9 @@ class TestNestedAndFastProjection:
     """Fast direct / ``JSON_TABLE`` projection (zero ``jsonb_each``) + nested dot-paths."""
 
     @pytest.mark.asyncio
-    async def test_nested_projection_jt_and_direct_parity(self, any_client, clean_realm):
+    async def test_nested_projection_jt_and_direct_parity(
+        self, any_client, clean_realm, pg_client
+    ):
         realm = clean_realm
         vt = f"nproj_{uuid.uuid4().hex[:8]}"
         await any_client.create_vertex_table(
@@ -568,10 +570,24 @@ class TestNestedAndFastProjection:
             v_empty.id: {},
         }
 
-        # Run twice: native server path (PG 17+ JSON_TABLE) AND forced PG 16 direct fallback!
+        # Verify auto-detection first, then test all paths supported by this PG server
+        # (PG 17+ exercises BOTH JSON_TABLE and forced PG 16 direct fallback for exact parity;
+        # PG 16 exercises the direct fallback and asserts auto-detection chose False).
+        server_ver_num = int(
+            (await pg_client.fetchrow("SHOW server_version_num"))["server_version_num"]
+        )
+        modes = (True, False) if server_ver_num >= 170000 else (False,)
+
         orig_flag = getattr(any_client, "_pg_supports_json_table", None)
         try:
-            for supports_jt in (True, False):
+            any_client._pg_supports_json_table = None
+            auto_rows = await any_client.find_vertices(
+                vt, realm, payload_fields=fields, include_embedding=False
+            )
+            assert {v.id: v.payload for v in auto_rows} == expected
+            assert any_client._pg_supports_json_table is (server_ver_num >= 170000)
+
+            for supports_jt in modes:
                 any_client._pg_supports_json_table = supports_jt
                 rows = await any_client.find_vertices(
                     vt, realm, payload_fields=fields, include_embedding=False

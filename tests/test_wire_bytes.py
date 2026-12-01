@@ -334,3 +334,101 @@ class TestWireBytesSQLAlchemyPostGraph:
             assert gv_rx >= 3000
         finally:
             await engine.dispose()
+
+
+class TestNonBlockingCallbackGuards:
+    """Reject async/non-callable callbacks at registration and warn on slow blocking callbacks."""
+
+    def test_rejects_async_and_non_callable_callbacks(self):
+        import functools
+
+        async def _async_cb(_ev: WireBytesEvent) -> None:
+            return None
+
+        class _AsyncCallableObj:
+            async def __call__(self, _ev: WireBytesEvent) -> None:
+                return None
+
+        sa_dsn = DSN.replace("postgresql://", "postgresql+asyncpg://", 1)
+        engine = create_async_engine(sa_dsn)
+        try:
+            for bad in (
+                _async_cb,
+                functools.partial(_async_cb),
+                _AsyncCallableObj(),
+                "not-a-callable",
+                123,
+            ):
+                with pytest.raises(TypeError, match="synchronous"):
+                    AsyncPostGraph(dsn=DSN, on_wire_bytes=bad)  # type: ignore[arg-type]
+                with pytest.raises(TypeError, match="synchronous"):
+                    SQLAlchemyPostGraph(engine, on_wire_bytes=bad)  # type: ignore[arg-type]
+        finally:
+            # No connections were opened; dispose synchronously via pool.
+            engine.sync_engine.dispose()
+
+    def test_runtime_awaitable_closed_and_slow_callback_warns(self, caplog):
+        import logging
+        import time
+        import warnings
+
+        from post_graph._wire import emit_wire_bytes
+
+        async def _coro_fn(_ev: WireBytesEvent) -> None:
+            return None
+
+        # 1. Sync wrapper returning a coroutine must be closed cleanly and logged as ERROR.
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
+            with caplog.at_level(logging.WARNING, logger="post_graph"):
+                emit_wire_bytes(
+                    lambda ev: _coro_fn(ev),  # type: ignore[arg-type,return-value]
+                    realm="r",
+                    op="get_vertices",
+                    tx_bytes=10,
+                    rx_bytes=20,
+                    rows=1,
+                )
+        assert any(
+            rec.levelno == logging.ERROR and "returned an awaitable" in rec.message
+            for rec in caplog.records
+        )
+        assert not any(
+            "was never awaited" in str(w.message) for w in caught_warnings
+        )
+
+        # 2. Fast sync callback logs no warning.
+        caplog.clear()
+        seen: list[WireBytesEvent] = []
+        with caplog.at_level(logging.WARNING, logger="post_graph"):
+            emit_wire_bytes(
+                seen.append,
+                realm="r",
+                op="get_vertices",
+                tx_bytes=10,
+                rx_bytes=20,
+                rows=1,
+            )
+        assert len(seen) == 1
+        assert not caplog.records
+
+        # 3. Blocking sync callback (>10ms) logs WARNING naming callback & duration.
+        def _slow_cb(_ev: WireBytesEvent) -> None:
+            time.sleep(0.020)
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="post_graph"):
+            emit_wire_bytes(
+                _slow_cb,
+                realm="r",
+                op="get_vertices",
+                tx_bytes=10,
+                rx_bytes=20,
+                rows=1,
+            )
+        assert any(
+            rec.levelno == logging.WARNING
+            and "_slow_cb" in rec.message
+            and "blocked the event loop" in rec.message
+            for rec in caplog.records
+        )

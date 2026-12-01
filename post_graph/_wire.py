@@ -8,7 +8,10 @@ wrapped and read/write paths incur zero overhead.
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import logging
+import time
 import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,6 +19,9 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Optional, Tuple
 
 logger = logging.getLogger("post_graph")
+
+# Callbacks run inline on the event loop; warn if one blocks past 10 ms.
+_SLOW_CALLBACK_WARN_SECS: float = 0.010
 
 _WIRE_OP_OVERRIDE: ContextVar[Optional[str]] = ContextVar("_post_graph_wire_op", default=None)
 _WIRE_REALM_OVERRIDE: ContextVar[Optional[str]] = ContextVar("_post_graph_wire_realm", default=None)
@@ -276,6 +282,39 @@ def row_count_of(result: Any) -> int:
     return 1
 
 
+def _is_async_callable(cb: Any) -> bool:
+    fn = cb
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    if inspect.iscoroutinefunction(fn):
+        return True
+    return inspect.iscoroutinefunction(type(fn).__call__)
+
+
+def _callback_name(cb: Any) -> str:
+    return getattr(cb, "__qualname__", None) or getattr(cb, "__name__", type(cb).__name__)
+
+
+def validate_wire_bytes_callback(
+    callback: Optional[WireBytesCallback],
+    name: str = "on_wire_bytes",
+) -> Optional[WireBytesCallback]:
+    """Ensure *callback* is ``None`` or a synchronous, non-coroutine callable."""
+    if callback is None:
+        return None
+    if not callable(callback):
+        raise TypeError(
+            f"{name} must be a synchronous callable or None, got {type(callback).__name__}"
+        )
+    if _is_async_callable(callback):
+        raise TypeError(
+            f"{name} must be a synchronous, non-blocking callable (not an async coroutine "
+            f"function); accumulate in-memory (e.g. ContextVar or queue.put_nowait) and "
+            f"flush asynchronously."
+        )
+    return callback
+
+
 def emit_wire_bytes(
     callback: Optional[WireBytesCallback],
     *,
@@ -285,27 +324,50 @@ def emit_wire_bytes(
     rx_bytes: int,
     rows: int,
 ) -> None:
-    """Invoke *callback* synchronously inside a swallowed-exception guard."""
+    """Invoke *callback* synchronously inside non-blocking and exception guards."""
     if callback is None:
         return
     eff_op = _WIRE_OP_OVERRIDE.get() or op
     eff_realm = _WIRE_REALM_OVERRIDE.get()
     if eff_realm is None:
         eff_realm = realm
+    event = WireBytesEvent(
+        realm=eff_realm,
+        op=eff_op,
+        tx_bytes=tx_bytes,
+        rx_bytes=rx_bytes,
+        rows=rows,
+    )
+    start = time.perf_counter()
     try:
-        callback(
-            WireBytesEvent(
-                realm=eff_realm,
-                op=eff_op,
-                tx_bytes=tx_bytes,
-                rx_bytes=rx_bytes,
-                rows=rows,
-            )
-        )
+        result = callback(event)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "on_wire_bytes callback raised for op=%s realm=%s (ignored): %s",
             eff_op,
             eff_realm,
             exc,
+        )
+        return
+    elapsed = time.perf_counter() - start
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        logger.error(
+            "on_wire_bytes callback %s returned an awaitable (%s) for op=%s; "
+            "callbacks must be synchronous and non-blocking — event ignored.",
+            _callback_name(callback),
+            type(result).__name__,
+            eff_op,
+        )
+        return
+    if elapsed > _SLOW_CALLBACK_WARN_SECS:
+        logger.warning(
+            "on_wire_bytes callback %s blocked the event loop for %.2fms (>%.0fms threshold) "
+            "on op=%s; callbacks must be non-blocking (accumulate in-memory or use "
+            "queue.put_nowait).",
+            _callback_name(callback),
+            elapsed * 1000.0,
+            _SLOW_CALLBACK_WARN_SECS * 1000.0,
+            eff_op,
         )

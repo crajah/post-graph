@@ -35,6 +35,7 @@ from post_graph._wire import (
     instrument_connection,
     override_wire_context,
     row_count_of,
+    validate_wire_bytes_callback,
 )
 from post_graph.errors import (
     CommitFailedError,
@@ -72,8 +73,10 @@ class SQLAlchemyPostGraph(SharedLogic):
         self._schema_cache = {}
         self._promoted_cache = {}
         self._pg_supports_json_table: Optional[bool] = None
-        self._on_wire_bytes: Optional[WireBytesCallback] = on_wire_bytes
-        self._track_wire_bytes: bool = bool(track_wire_bytes or on_wire_bytes is not None)
+        self._on_wire_bytes: Optional[WireBytesCallback] = validate_wire_bytes_callback(
+            on_wire_bytes
+        )
+        self._track_wire_bytes: bool = bool(track_wire_bytes or self._on_wire_bytes is not None)
         if self._track_wire_bytes and isinstance(engine_or_connection, AsyncConnection):
             instrument_connection(engine_or_connection)
         # Set on the client transaction() yields: the actor every call in the

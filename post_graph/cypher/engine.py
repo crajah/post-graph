@@ -8,6 +8,8 @@ a Cypher CREATE must not be a second, weaker way into the database.
 import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from post_graph._wire import override_wire_context
+
 from .ast import (
     Create,
     Delete,
@@ -171,7 +173,8 @@ class CypherSession:
 
     async def _run_read(self, ast: Query, parameters: Dict[str, Any]) -> List[Dict[str, Any]]:
         sql, params, columns = self._translate(ast, parameters)
-        rows = await self.client._fetch(sql, *params)
+        with override_wire_context(op="cypher", realm=self.realm):
+            rows = await self.client._fetch(sql, *params)
         out = []
         for row in rows:
             d = dict(row)
@@ -227,6 +230,8 @@ class CypherSession:
                 tx_client = type(self.client)(
                     connection_or_pool=conn,
                     schema_per_realm=self.client.schema_per_realm,
+                    on_wire_bytes=getattr(self.client, "_on_wire_bytes", None),
+                    track_wire_bytes=getattr(self.client, "_track_wire_bytes", False),
                 )
                 # The schema and promotion caches are expensive to rebuild and
                 # describe the database, not the connection.

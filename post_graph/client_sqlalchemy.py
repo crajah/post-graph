@@ -28,6 +28,14 @@ from post_graph._shared import (
     RESERVED_SPACE_ALL,
     SharedLogic,
 )
+from post_graph._wire import (
+    WireBytesCallback,
+    connection_wire_bytes,
+    emit_wire_bytes,
+    instrument_connection,
+    override_wire_context,
+    row_count_of,
+)
 from post_graph.errors import (
     CommitFailedError,
     ConcurrentModificationError,
@@ -55,12 +63,19 @@ class SQLAlchemyPostGraph(SharedLogic):
         self,
         engine_or_connection: Union[AsyncEngine, AsyncConnection],
         schema_per_realm: bool = False,
+        *,
+        on_wire_bytes: Optional[WireBytesCallback] = None,
+        track_wire_bytes: bool = False,
     ):
         self.engine_or_connection = engine_or_connection
         self.schema_per_realm = schema_per_realm
         self._schema_cache = {}
         self._promoted_cache = {}
         self._pg_supports_json_table: Optional[bool] = None
+        self._on_wire_bytes: Optional[WireBytesCallback] = on_wire_bytes
+        self._track_wire_bytes: bool = bool(track_wire_bytes or on_wire_bytes is not None)
+        if self._track_wire_bytes and isinstance(engine_or_connection, AsyncConnection):
+            instrument_connection(engine_or_connection)
         # Set on the client transaction() yields: the actor every call in the
         # block is attributed to unless it names its own, and the marker that
         # makes a nested transaction() refuse.
@@ -78,6 +93,9 @@ class SQLAlchemyPostGraph(SharedLogic):
         pool_timeout: float = 30.0,
         pool_recycle: int = 1800,
         pool_pre_ping: bool = True,
+        *,
+        on_wire_bytes: Optional[WireBytesCallback] = None,
+        track_wire_bytes: bool = False,
         **engine_kwargs,
     ) -> "SQLAlchemyPostGraph":
         """Create a client with a configured connection pool.
@@ -96,7 +114,12 @@ class SQLAlchemyPostGraph(SharedLogic):
             pool_pre_ping=pool_pre_ping,
             **engine_kwargs,
         )
-        return cls(engine, schema_per_realm=schema_per_realm)
+        return cls(
+            engine,
+            schema_per_realm=schema_per_realm,
+            on_wire_bytes=on_wire_bytes,
+            track_wire_bytes=track_wire_bytes,
+        )
 
     def get_pool_status(self) -> Optional[Dict[str, Any]]:
         """Return live pool status or None if not backed by an engine."""
@@ -363,7 +386,58 @@ class SQLAlchemyPostGraph(SharedLogic):
                 "client the block was opened on."
             )
 
-    async def _run_in_tx(self, func, user_id: Optional[str] = None):
+    async def _run_read(
+        self, fn, *, op: str, realm: Optional[str] = None, commit: bool = False
+    ):
+        """Acquire a connection (if engine-backed), run *fn*, and emit wire bytes when observed."""
+        cb = self._on_wire_bytes
+        if cb is None:
+            if self._bound:
+                return await fn(self.engine_or_connection)
+            async with self.engine_or_connection.connect() as conn:
+                result = await fn(conn)
+                if commit:
+                    await conn.commit()
+                return result
+
+        async def _observed(conn, *, do_commit: bool):
+            instrument_connection(conn)
+            tx0, rx0 = connection_wire_bytes(conn)
+            result = None
+            succeeded = False
+            try:
+                result = await fn(conn)
+                if do_commit:
+                    await conn.commit()
+                succeeded = True
+                return result
+            finally:
+                tx1, rx1 = connection_wire_bytes(conn)
+                d_tx = tx1 - tx0
+                d_rx = rx1 - rx0
+                if succeeded or d_tx > 0 or d_rx > 0:
+                    emit_wire_bytes(
+                        cb,
+                        realm=realm,
+                        op=op,
+                        tx_bytes=d_tx,
+                        rx_bytes=d_rx,
+                        rows=row_count_of(result) if succeeded else 0,
+                    )
+
+        if self._bound:
+            return await _observed(self.engine_or_connection, do_commit=False)
+        async with self.engine_or_connection.connect() as conn:
+            return await _observed(conn, do_commit=commit)
+
+    async def _run_in_tx(
+        self,
+        func,
+        user_id: Optional[str] = None,
+        *,
+        op: str = "write",
+        realm: Optional[str] = None,
+    ):
         """Helper to run a function block within a transaction and optional audit user context."""
         self._assert_usable()
         # Inside transaction(), a call that named no actor is attributed to the
@@ -380,15 +454,52 @@ class SQLAlchemyPostGraph(SharedLogic):
                 await conn.execute(text("SELECT set_config('app.current_user_id', '', true)"))
             return await func(conn)
 
-        if self._bound:
-            if self.engine_or_connection.in_transaction():
-                return await _execute_block(self.engine_or_connection)
-            else:
-                async with self.engine_or_connection.begin():
+        cb = self._on_wire_bytes
+        if cb is None:
+            if self._bound:
+                if self.engine_or_connection.in_transaction():
                     return await _execute_block(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.begin() as conn:
-                return await _execute_block(conn)
+                else:
+                    async with self.engine_or_connection.begin():
+                        return await _execute_block(self.engine_or_connection)
+            else:
+                async with self.engine_or_connection.begin() as conn:
+                    return await _execute_block(conn)
+
+        async def _observed_tx(conn, *, open_tx: bool):
+            instrument_connection(conn)
+            tx0, rx0 = connection_wire_bytes(conn)
+            result = None
+            succeeded = False
+            try:
+                if open_tx:
+                    async with conn.begin():
+                        result = await _execute_block(conn)
+                else:
+                    result = await _execute_block(conn)
+                succeeded = True
+                return result
+            finally:
+                tx1, rx1 = connection_wire_bytes(conn)
+                d_tx = tx1 - tx0
+                d_rx = rx1 - rx0
+                if succeeded or d_tx > 0 or d_rx > 0:
+                    emit_wire_bytes(
+                        cb,
+                        realm=realm,
+                        op=op,
+                        tx_bytes=d_tx,
+                        rx_bytes=d_rx,
+                        rows=row_count_of(result) if succeeded else 0,
+                    )
+
+        if self._bound:
+            return await _observed_tx(
+                self.engine_or_connection,
+                open_tx=not self.engine_or_connection.in_transaction(),
+            )
+        async with self.engine_or_connection.connect() as conn:
+            return await _observed_tx(conn, open_tx=True)
 
     async def _table_exists(
         self, conn: AsyncConnection, table_name: str, realm: Optional[str] = None
@@ -811,22 +922,44 @@ class SQLAlchemyPostGraph(SharedLogic):
         target = self.engine_or_connection
         own_connection = not isinstance(target, AsyncConnection)
         conn = await target.connect() if own_connection else target
-        scoped = SQLAlchemyPostGraph(conn, schema_per_realm=self.schema_per_realm)
+        cb = self._on_wire_bytes
+        if cb is not None or self._track_wire_bytes:
+            instrument_connection(conn)
+        scoped = SQLAlchemyPostGraph(
+            conn,
+            schema_per_realm=self.schema_per_realm,
+            on_wire_bytes=cb,
+            track_wire_bytes=self._track_wire_bytes,
+        )
         scoped._tx_user_id = user_id
         scoped._schema_cache = self._schema_cache
         scoped._promoted_cache = self._promoted_cache
         scoped._column_cache = self._col_cache_dict()
         scoped._pg_supports_json_table = self._pg_supports_json_table
+        framing_tx = 0
+        framing_rx = 0
+        if cb is not None:
+            ftx0, frx0 = connection_wire_bytes(conn)
         tx = await conn.begin()
         try:
             if ms is not None:
                 await conn.execute(
                     text(f"SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'")
                 )
+            if cb is not None:
+                ftx1, frx1 = connection_wire_bytes(conn)
+                framing_tx += ftx1 - ftx0
+                framing_rx += frx1 - frx0
             yield scoped
         except BaseException:
             try:
+                if cb is not None:
+                    ftx0, frx0 = connection_wire_bytes(conn)
                 await tx.rollback()
+                if cb is not None:
+                    ftx1, frx1 = connection_wire_bytes(conn)
+                    framing_tx += ftx1 - ftx0
+                    framing_rx += frx1 - frx0
             except Exception as rollback_error:  # noqa: BLE001
                 logger.warning(
                     "Rollback failed after an error in transaction(); the "
@@ -836,7 +969,13 @@ class SQLAlchemyPostGraph(SharedLogic):
             raise
         else:
             try:
+                if cb is not None:
+                    ftx0, frx0 = connection_wire_bytes(conn)
                 await tx.commit()
+                if cb is not None:
+                    ftx1, frx1 = connection_wire_bytes(conn)
+                    framing_tx += ftx1 - ftx0
+                    framing_rx += frx1 - frx0
             except Exception as e:  # noqa: BLE001
                 raise CommitFailedError(
                     f"The transaction body completed and COMMIT failed: {e}. "
@@ -845,6 +984,15 @@ class SQLAlchemyPostGraph(SharedLogic):
                 ) from e
         finally:
             scoped._poisoned = True
+            if cb is not None and (framing_tx > 0 or framing_rx > 0):
+                emit_wire_bytes(
+                    cb,
+                    realm=None,
+                    op="transaction_framing",
+                    tx_bytes=framing_tx,
+                    rx_bytes=framing_rx,
+                    rows=0,
+                )
             if own_connection:
                 await conn.close()
 
@@ -865,19 +1013,37 @@ class SQLAlchemyPostGraph(SharedLogic):
         target = self.engine_or_connection
         own_connection = not isinstance(target, AsyncConnection)
         conn = await target.connect() if own_connection else target
-        scoped = SQLAlchemyPostGraph(conn, schema_per_realm=self.schema_per_realm)
+        cb = self._on_wire_bytes
+        if cb is not None or self._track_wire_bytes:
+            instrument_connection(conn)
+        scoped = SQLAlchemyPostGraph(
+            conn,
+            schema_per_realm=self.schema_per_realm,
+            on_wire_bytes=cb,
+            track_wire_bytes=self._track_wire_bytes,
+        )
         scoped._schema_cache = self._schema_cache
         scoped._promoted_cache = self._promoted_cache
         scoped._column_cache = self._col_cache_dict()
         scoped._pg_supports_json_table = self._pg_supports_json_table
+        framing_tx = 0
+        framing_rx = 0
         try:
             if conn.in_transaction():
                 if ms is not None:
+                    if cb is not None:
+                        ftx0, frx0 = connection_wire_bytes(conn)
                     await conn.execute(
                         text(f"SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'")
                     )
+                    if cb is not None:
+                        ftx1, frx1 = connection_wire_bytes(conn)
+                        framing_tx += ftx1 - ftx0
+                        framing_rx += frx1 - frx0
                 yield scoped
             else:
+                if cb is not None:
+                    ftx0, frx0 = connection_wire_bytes(conn)
                 tx = await conn.begin()
                 try:
                     await conn.execute(text("SET TRANSACTION READ ONLY"))
@@ -885,10 +1051,20 @@ class SQLAlchemyPostGraph(SharedLogic):
                         await conn.execute(
                             text(f"SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'")
                         )
+                    if cb is not None:
+                        ftx1, frx1 = connection_wire_bytes(conn)
+                        framing_tx += ftx1 - ftx0
+                        framing_rx += frx1 - frx0
                     yield scoped
                 except BaseException:
                     try:
+                        if cb is not None:
+                            ftx0, frx0 = connection_wire_bytes(conn)
                         await tx.rollback()
+                        if cb is not None:
+                            ftx1, frx1 = connection_wire_bytes(conn)
+                            framing_tx += ftx1 - ftx0
+                            framing_rx += frx1 - frx0
                     except Exception as rollback_error:  # noqa: BLE001
                         logger.warning(
                             "Rollback failed after an error in reading(); "
@@ -897,9 +1073,24 @@ class SQLAlchemyPostGraph(SharedLogic):
                         )
                     raise
                 else:
+                    if cb is not None:
+                        ftx0, frx0 = connection_wire_bytes(conn)
                     await tx.commit()
+                    if cb is not None:
+                        ftx1, frx1 = connection_wire_bytes(conn)
+                        framing_tx += ftx1 - ftx0
+                        framing_rx += frx1 - frx0
         finally:
             scoped._poisoned = True
+            if cb is not None and (framing_tx > 0 or framing_rx > 0):
+                emit_wire_bytes(
+                    cb,
+                    realm=None,
+                    op="reading_framing",
+                    tx_bytes=framing_tx,
+                    rx_bytes=framing_rx,
+                    rows=0,
+                )
             if own_connection:
                 await conn.close()
 
@@ -1749,7 +1940,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='add_vertex', realm=realm)
 
     async def insert_vertex(
         self,
@@ -1813,7 +2004,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 )
             return result.rowcount == 1
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='insert_vertex', realm=realm)
 
     async def upsert_vertex(
         self,
@@ -1975,7 +2166,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='upsert_vertex', realm=realm)
 
     async def update_vertex(
         self,
@@ -2110,7 +2301,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 _client=self,
             )
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='update_vertex', realm=realm)
 
     async def batch_upsert_vertices(
         self,
@@ -2278,11 +2469,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        if self._bound:
-            result = await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                result = await _op(conn)
+        result = await self._run_read(_op, op='get_vertex', realm=realm)
         if strict and result is None:
             raise VertexNotFoundError(
                 f"Vertex '{vertex_id}' not found in table '{table_name}', realm '{realm}'."
@@ -2374,11 +2561,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_vertices', realm=realm)
 
     async def get_vertices_by_ids(
         self,
@@ -2459,11 +2642,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_vertices_by_ids', realm=realm)
 
     async def table_watermarks(
         self,
@@ -2527,11 +2706,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 for tbl in table_list
             }
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='table_watermarks', realm=realm)
 
     async def get_vertices_multi_realm(
         self,
@@ -2648,11 +2823,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_vertices_multi_realm', realm=(realms[0] if len(realms) == 1 else None))
 
     async def advisory_xact_lock(self, table_name: str, realm: str) -> None:
         """Serialise writers to one (realm, table) for the rest of this transaction.
@@ -2706,19 +2877,20 @@ class SQLAlchemyPostGraph(SharedLogic):
         :meth:`advisory_xact_lock` in the same transaction if more than one
         writer can append here.
         """
-        rows = await self.find_vertices(
-            table_name,
-            realm=realm,
-            space=space,
-            spaces=spaces,
-            order_by_column="id",
-            descending=True,
-            limit=1,
-            payload_fields=payload_fields,
-            exclude_payload_fields=exclude_payload_fields,
-            include_embedding=include_embedding,
-            raw_payload=raw_payload,
-        )
+        with override_wire_context(op="newest_vertex"):
+            rows = await self.find_vertices(
+                table_name,
+                realm=realm,
+                space=space,
+                spaces=spaces,
+                order_by_column="id",
+                descending=True,
+                limit=1,
+                payload_fields=payload_fields,
+                exclude_payload_fields=exclude_payload_fields,
+                include_embedding=include_embedding,
+                raw_payload=raw_payload,
+            )
         return rows[0] if rows else None
 
     async def find_vertices(
@@ -2847,11 +3019,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='find_vertices', realm=realm)
 
     async def get_vertex_by_uuid(
         self,
@@ -2927,11 +3095,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
                 return None
 
-        if self._bound:
-            result = await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                result = await _op(conn)
+        result = await self._run_read(_op, op='get_vertex_by_uuid', realm=realm)
         if strict and result is None:
             raise VertexNotFoundError(
                 f"Vertex with uuid '{uuid}' not found in table '{table_name}', realm '{realm}'."
@@ -3127,11 +3291,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 results.append((v, dist))
             return results
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='vector_search', realm=realm)
 
     async def vector_search_edges(
         self,
@@ -3242,11 +3402,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 results.append((e, float(r["distance"])))
             return results
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='vector_search_edges', realm=realm)
 
     async def count_vertices(
         self,
@@ -3292,10 +3448,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        async with self.engine_or_connection.connect() as conn:
-            return await _op(conn)
+        return await self._run_read(_op, op='count_vertices', realm=realm)
 
     async def count_edges(
         self,
@@ -3344,10 +3497,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        async with self.engine_or_connection.connect() as conn:
-            return await _op(conn)
+        return await self._run_read(_op, op='count_edges', realm=realm)
 
     async def delete_vertices(
         self,
@@ -3387,7 +3537,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='delete_vertices', realm=realm)
 
     async def create_payload_index(
         self,
@@ -3488,7 +3638,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='delete_vertex', realm=realm)
 
     async def fulltext_search_vertices(
         self,
@@ -3585,13 +3735,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                result = await _op(conn)
-                await conn.commit()
-                return result
+        return await self._run_read(_op, op='fulltext_search_vertices', realm=realm, commit=True)
 
     async def fulltext_search_edges(
         self,
@@ -3692,13 +3836,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                result = await _op(conn)
-                await conn.commit()
-                return result
+        return await self._run_read(_op, op='fulltext_search_edges', realm=realm, commit=True)
 
     async def add_edge(
         self,
@@ -3857,7 +3995,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='add_edge', realm=realm)
 
     async def upsert_edge(
         self,
@@ -4039,7 +4177,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='upsert_edge', realm=realm)
 
     async def get_edge(
         self,
@@ -4110,11 +4248,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        if self._bound:
-            row = await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                row = await _op(conn)
+        row = await self._run_read(_op, op='get_edge', realm=realm)
 
         if not row:
             result = await self.get_edge_by_uuid(
@@ -4227,11 +4361,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
                 return None
 
-        if self._bound:
-            result = await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                result = await _op(conn)
+        result = await self._run_read(_op, op='get_edge_by_uuid', realm=realm)
         if strict and result is None:
             raise EdgeNotFoundError(
                 f"Edge with uuid '{uuid}' not found in table '{table_name}', realm '{realm}'."
@@ -4331,11 +4461,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_edges', realm=realm)
 
     async def get_edges_by_ids(
         self,
@@ -4424,11 +4550,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_edges_by_ids', realm=realm)
 
     async def get_edges_multi_realm(
         self,
@@ -4557,11 +4679,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_edges_multi_realm', realm=(realms[0] if len(realms) == 1 else None))
 
     async def find_edges(
         self,
@@ -4695,11 +4813,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             except ProgrammingError:
                 raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='find_edges', realm=realm)
 
     async def delete_edge(
         self, table_name: str, realm: str, edge_id: str, user_id: Optional[str] = None
@@ -4722,7 +4836,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
                 raise PostGraphError(f"Programming error: {e}")
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='delete_edge', realm=realm)
 
     async def drop_audit_table(
         self, table_name: str, realm: Optional[str] = None, user_id: Optional[str] = None
@@ -4770,7 +4884,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             await conn.execute(text(f"DROP TABLE IF EXISTS {audit_table_ref};"))
             return bool(existed)
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='drop_audit_table', realm=realm)
 
     async def delete_realm(self, realm: str, user_id: Optional[str] = None) -> int:
         """Delete all rows belonging to a specific realm from all graph tables (vertices, edges, and audit tables)."""
@@ -4803,7 +4917,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 total_deleted += res.rowcount
             return total_deleted
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='delete_realm', realm=realm)
 
     async def get_edge_schema(
         self, conn: AsyncConnection, edge_table: str, realm: Optional[str] = None
@@ -4952,11 +5066,7 @@ class SQLAlchemyPostGraph(SharedLogic):
 
             return results
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_neighbors', realm=realm)
 
     @staticmethod
     def _padded_date_sql(expr: str) -> str:
@@ -5202,11 +5312,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 for row in rows
             ]
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='traverse', realm=realm)
 
     async def shortest_path(
         self,
@@ -5329,11 +5435,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         if conn:
             return await _op(conn)
         else:
-            if self._bound:
-                return await _op(self.engine_or_connection)
-            else:
-                async with self.engine_or_connection.connect() as conn:
-                    return await _op(conn)
+            return await self._run_read(_op, op='shortest_path', realm=realm)
 
     async def connected_components(
         self,
@@ -5402,11 +5504,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             result = await conn.execute(text(query), {"realm": realm})
             return [list(r[1]) for r in result.fetchall()]
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='connected_components', realm=realm)
 
     async def weighted_shortest_path(
         self,
@@ -5528,11 +5626,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 "total_weight": float(row["total_weight"]),
             }
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='weighted_shortest_path', realm=realm)
 
     async def add_vertex_data(
         self,
@@ -5636,7 +5730,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 embedding=emb,
             )
 
-        return await self._run_in_tx(_op, user_id)
+        return await self._run_in_tx(_op, user_id, op='add_vertex_data', realm=realm)
 
     async def get_vertex_data(
         self,
@@ -5714,11 +5808,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 )
             return results
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_vertex_data', realm=realm)
 
     async def get_latest_vertex_data(
         self,
@@ -5732,16 +5822,17 @@ class SQLAlchemyPostGraph(SharedLogic):
         raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Fetch the latest append-only data record (version) for a vertex."""
-        records = await self.get_vertex_data(
-            table_name,
-            realm,
-            vertex_id,
-            limit=1,
-            payload_fields=payload_fields,
-            exclude_payload_fields=exclude_payload_fields,
-            include_embedding=include_embedding,
-            raw_payload=raw_payload,
-        )
+        with override_wire_context(op="get_latest_vertex_data"):
+            records = await self.get_vertex_data(
+                table_name,
+                realm,
+                vertex_id,
+                limit=1,
+                payload_fields=payload_fields,
+                exclude_payload_fields=exclude_payload_fields,
+                include_embedding=include_embedding,
+                raw_payload=raw_payload,
+            )
         return records[0] if records else None
 
     async def get_vertex_data_by_id(
@@ -5808,11 +5899,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 embedding=emb,
             )
 
-        if self._bound:
-            return await _op(self.engine_or_connection)
-        else:
-            async with self.engine_or_connection.connect() as conn:
-                return await _op(conn)
+        return await self._run_read(_op, op='get_vertex_data_by_id', realm=realm)
 
     async def add_edge_data(
         self,
@@ -5825,15 +5912,16 @@ class SQLAlchemyPostGraph(SharedLogic):
         user_id: Optional[str] = None,
     ) -> DataRecord:
         """Append a historical record to {table_name}_data table for an edge."""
-        return await self.add_vertex_data(
-            table_name,
-            realm,
-            edge_id,
-            payload,
-            timestamp=timestamp,
-            embedding=embedding,
-            user_id=user_id,
-        )
+        with override_wire_context(op="add_edge_data"):
+            return await self.add_vertex_data(
+                table_name,
+                realm,
+                edge_id,
+                payload,
+                timestamp=timestamp,
+                embedding=embedding,
+                user_id=user_id,
+            )
 
     async def get_edge_data(
         self,
@@ -5848,16 +5936,17 @@ class SQLAlchemyPostGraph(SharedLogic):
         raw_payload: bool = False,
     ) -> List[DataRecord]:
         """Fetch append-only data records for an edge sorted by timestamp descending."""
-        return await self.get_vertex_data(
-            table_name,
-            realm,
-            edge_id,
-            limit=limit,
-            payload_fields=payload_fields,
-            exclude_payload_fields=exclude_payload_fields,
-            include_embedding=include_embedding,
-            raw_payload=raw_payload,
-        )
+        with override_wire_context(op="get_edge_data"):
+            return await self.get_vertex_data(
+                table_name,
+                realm,
+                edge_id,
+                limit=limit,
+                payload_fields=payload_fields,
+                exclude_payload_fields=exclude_payload_fields,
+                include_embedding=include_embedding,
+                raw_payload=raw_payload,
+            )
 
     async def get_latest_edge_data(
         self,
@@ -5871,15 +5960,16 @@ class SQLAlchemyPostGraph(SharedLogic):
         raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Fetch the latest append-only data record for an edge."""
-        return await self.get_latest_vertex_data(
-            table_name,
-            realm,
-            edge_id,
-            payload_fields=payload_fields,
-            exclude_payload_fields=exclude_payload_fields,
-            include_embedding=include_embedding,
-            raw_payload=raw_payload,
-        )
+        with override_wire_context(op="get_latest_edge_data"):
+            return await self.get_latest_vertex_data(
+                table_name,
+                realm,
+                edge_id,
+                payload_fields=payload_fields,
+                exclude_payload_fields=exclude_payload_fields,
+                include_embedding=include_embedding,
+                raw_payload=raw_payload,
+            )
 
     async def get_edge_data_by_id(
         self,
@@ -5893,12 +5983,13 @@ class SQLAlchemyPostGraph(SharedLogic):
         raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Query a specific data entry by its sequential data_id for an edge."""
-        return await self.get_vertex_data_by_id(
-            table_name,
-            realm,
-            data_id,
-            payload_fields=payload_fields,
-            exclude_payload_fields=exclude_payload_fields,
-            include_embedding=include_embedding,
-            raw_payload=raw_payload,
-        )
+        with override_wire_context(op="get_edge_data_by_id"):
+            return await self.get_vertex_data_by_id(
+                table_name,
+                realm,
+                data_id,
+                payload_fields=payload_fields,
+                exclude_payload_fields=exclude_payload_fields,
+                include_embedding=include_embedding,
+                raw_payload=raw_payload,
+            )

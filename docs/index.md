@@ -245,9 +245,11 @@ filters={"ended": ABSENT}      # key not present at all
 
 One behaviour to know: containment, not equality, for nested values — `{"tags": ["a"]}` matches a payload whose `tags` is `["a", "b"]`. For scalar filters the two are identical.
 
-## Production primitives (`1.6` – `1.17`)
+## Production primitives (`1.6` – `1.18`)
 
 Everything above covers the core graph model. Later releases added the operational primitives needed so an application never has to drop to raw SQL alongside `post-graph`:
+
+- **Zero-I/O PGv3 wire-byte observer (`1.18`):** opt-in `on_wire_bytes` / `track_wire_bytes` on `AsyncPostGraph` and `SQLAlchemyPostGraph`, plus `WireBytesEvent`, `WireBytesCallback`, `connection_wire_bytes(conn)`, `instrument_connection(conn)`, and `wire_bytes_connect` for exact per-operation and per-transaction socket byte metering with zero overhead when disabled.
 
 - **High-throughput reads & PostgreSQL 17/18 optimizations (`1.17`):** multi-space `spaces=` batching (`t.space = ANY($N::text[])`) and plain non-default `t.space = $N` predicates, `async with client.reading() as ro:` single-connection read-only sessions, single-query `UNION ALL` `table_watermarks()`, batch `get_vertices_by_ids()` / `get_edges_by_ids()`, keyset `after_cursor` / `before_cursor` pagination, `raw_payload=True` UTF-8 JSON `bytes` passthrough, B-tree-aligned `eq_filters=`, outgoing `idx_{table}_from (realm, from_id)` edge indexes, and lean table options (`temporal_keys=()`, `history=False`, `gin_opclass="jsonb_path_ops" | None`).
 - **Server-side payload & vector projection:** every vertex, edge, search, and `_data` read accepts `payload_fields=[...]` (including nested dot-paths like `"identity.display_name"`, compiled to PostgreSQL 17+ `JSON_TABLE` or PG 16 direct `->`/`#>` with zero `jsonb_each`), `exclude_payload_fields=[...]`, `include_embedding=False`, and `raw_payload=True`, and vector-column presence is cached per `(realm, table)` via `pg_attribute` so non-vector and TOASTed tables never serialize full rows to JSONB.

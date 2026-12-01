@@ -380,6 +380,26 @@ raw_rows = await pg.find_vertices(
 - **B-tree index-aligned scalar equality (`eq_filters=`):** `find_vertices`, `count_vertices`, `find_edges`, and `count_edges` accept `eq_filters={"entity_key": "foo", "seq": 10}`, compiling directly to `(t.payload->>'k') = $N` / `((t.payload->>'k')::numeric) = $N::numeric` to hit `create_payload_index` B-tree indexes.
 - **Lean table options & outgoing edge index:** `create_vertex_table` and `create_edge_table` accept `temporal_keys=()` (skip default `t_created`/`t_expired` generated columns), `history=False` (skip `{table}_data` shadow table), and `gin_opclass="jsonb_ops" | "jsonb_path_ops" | None`. `create_edge_table` creates both `idx_{table}_from (realm, from_id)` and `idx_{table}_to (realm, to_id)`.
 
+### Zero-I/O PGv3 Wire-Byte Observer (`1.18.0`)
+
+Opt-in per-operation and per-connection PostgreSQL v3 socket byte metering (zero overhead when `on_wire_bytes=None` and `track_wire_bytes=False`):
+
+```python
+from post_graph import AsyncPostGraph, WireBytesEvent, connection_wire_bytes, wire_bytes_connect
+
+def on_wire(ev: WireBytesEvent) -> None:
+    print(ev.realm, ev.op, ev.tx_bytes, ev.rx_bytes, ev.rows)
+
+pg = AsyncPostGraph(dsn=dsn, on_wire_bytes=on_wire)
+await pg.connect()
+# Or pass connect=wire_bytes_connect to your own asyncpg.create_pool(...) and
+# snapshot connection_wire_bytes(conn) before/after BEGIN / SET LOCAL ROLE / COMMIT.
+```
+
+- **Exported primitives:** `WireBytesEvent(realm, op, tx_bytes, rx_bytes, rows)`, `WireBytesCallback`, `connection_wire_bytes(conn)`, `instrument_connection(conn)`, and `wire_bytes_connect`.
+- **No double-counting:** inside `reading()` and `transaction()`, inner operations emit their own query deltas while `reading_framing` / `transaction_framing` emit only `BEGIN` / `SET LOCAL` / `COMMIT` / `ROLLBACK` framing bytes.
+- **Observer isolation:** callback exceptions are caught and logged so metering bugs never break or roll back database operations.
+
 ## 🔌 Connection Pooling for Fleets
 
 Each client manages an asyncpg pool. `pool_min_size` defaults to **1** (lazy):

@@ -245,11 +245,12 @@ filters={"ended": ABSENT}      # key not present at all
 
 One behaviour to know: containment, not equality, for nested values — `{"tags": ["a"]}` matches a payload whose `tags` is `["a", "b"]`. For scalar filters the two are identical.
 
-## Production primitives (`1.6` – `1.16`)
+## Production primitives (`1.6` – `1.17`)
 
 Everything above covers the core graph model. Later releases added the operational primitives needed so an application never has to drop to raw SQL alongside `post-graph`:
 
-- **Server-side payload & vector projection:** every vertex, edge, search, and `_data` read accepts `payload_fields=[...]`, `exclude_payload_fields=[...]`, and `include_embedding=False` (preserving `JSON_NULL` vs `ABSENT` semantics in a single JSONB detoast), and vector-column presence is cached per `(realm, table)` via `pg_attribute` so non-vector and TOASTed tables never serialize full rows to JSONB.
+- **High-throughput reads & PostgreSQL 17/18 optimizations (`1.17`):** multi-space `spaces=` batching (`t.space = ANY($N::text[])`) and plain non-default `t.space = $N` predicates, `async with client.reading() as ro:` single-connection read-only sessions, single-query `UNION ALL` `table_watermarks()`, batch `get_vertices_by_ids()` / `get_edges_by_ids()`, keyset `after_cursor` / `before_cursor` pagination, `raw_payload=True` UTF-8 JSON `bytes` passthrough, B-tree-aligned `eq_filters=`, outgoing `idx_{table}_from (realm, from_id)` edge indexes, and lean table options (`temporal_keys=()`, `history=False`, `gin_opclass="jsonb_path_ops" | None`).
+- **Server-side payload & vector projection:** every vertex, edge, search, and `_data` read accepts `payload_fields=[...]` (including nested dot-paths like `"identity.display_name"`, compiled to PostgreSQL 17+ `JSON_TABLE` or PG 16 direct `->`/`#>` with zero `jsonb_each`), `exclude_payload_fields=[...]`, `include_embedding=False`, and `raw_payload=True`, and vector-column presence is cached per `(realm, table)` via `pg_attribute` so non-vector and TOASTed tables never serialize full rows to JSONB.
 - **O(1) monotonic sequence sync:** explicit-ID `add_vertex` / `add_edge` writes advance sequences monotonically via `pg_sequence_last_value` without scanning `MAX(id)` or rewinding under space-scoped RLS (`sync_sequence=False` skips it altogether).
 - **Privilege-scoped writes:** `update_vertex` runs a bare `UPDATE` (never `INSERT ... ON CONFLICT`) for roles granted `SELECT, UPDATE`; `insert_vertex` runs untargeted `INSERT ... ON CONFLICT DO NOTHING` for `INSERT`-only append ledgers.
 - **Optimistic concurrency & transactions:** `expected_updated_at` on `update_vertex` / `upsert_vertex` raises `ConcurrentModificationError` on lost races; `client.transaction(user_id=...)` groups multi-step writes atomically while preserving audit attribution (`CommitFailedError` / `NestedTransactionError`).

@@ -21,7 +21,11 @@ from post_graph._query import (
     should_sync_sequence,
     validate_order_column,
 )
-from post_graph._shared import PG_COLUMN_EXISTS_ASYNC_SQL, SharedLogic
+from post_graph._shared import (
+    PG_COLUMN_EXISTS_ASYNC_SQL,
+    RESERVED_SPACE_ALL,
+    SharedLogic,
+)
 from post_graph.errors import (
     CommitFailedError,
     ConcurrentModificationError,
@@ -33,12 +37,16 @@ from post_graph.errors import (
     UniqueConstraintError,
     VertexNotFoundError,
 )
-from post_graph.models import ABSENT, JSON_NULL, DataRecord, Edge, Vertex
+from post_graph.models import (
+    ABSENT,
+    JSON_NULL,
+    DataRecord,
+    Edge,
+    TableWatermark,
+    Vertex,
+)
 
 logger = logging.getLogger("post_graph")
-
-
-RESERVED_SPACE_ALL = "__all__"
 
 
 class AsyncPostGraph(SharedLogic):
@@ -68,6 +76,7 @@ class AsyncPostGraph(SharedLogic):
         self._pool = None
         self._schema_cache = {}
         self._promoted_cache = {}
+        self._pg_supports_json_table: Optional[bool] = None
         # Set on the client yielded by transaction(): the actor every call in
         # the block is attributed to unless it names its own, and the marker
         # that makes a nested transaction() refuse.
@@ -576,11 +585,15 @@ class AsyncPostGraph(SharedLogic):
         return await self._table_has_column(conn, table_name, realm, "embedding")
 
     async def _add_vector_column(
-        self, table_name: str, table_ref: str, data_table_ref: str, vector_dim: int
+        self,
+        table_name: str,
+        table_ref: str,
+        data_table_ref: Optional[str],
+        vector_dim: int,
     ):
-        """Add pgvector embedding columns and HNSW indexes to a table and its data table.
+        """Add pgvector embedding columns and HNSW indexes to a table (and its data table if present).
 
-        Callers must invoke this only after both tables exist.
+        Callers must invoke this only after the target table(s) exist.
         """
         try:
             await self._execute_ddl("CREATE EXTENSION IF NOT EXISTS vector;")
@@ -590,12 +603,13 @@ class AsyncPostGraph(SharedLogic):
             await self._execute_ddl(
                 f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_embedding" ON {table_ref} USING hnsw (embedding vector_cosine_ops);'
             )
-            await self._execute_ddl(
-                f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS embedding vector({vector_dim});"
-            )
-            await self._execute_ddl(
-                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_embedding" ON {data_table_ref} USING hnsw (embedding vector_cosine_ops);'
-            )
+            if data_table_ref is not None:
+                await self._execute_ddl(
+                    f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS embedding vector({vector_dim});"
+                )
+                await self._execute_ddl(
+                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_embedding" ON {data_table_ref} USING hnsw (embedding vector_cosine_ops);'
+                )
         except Exception as e:
             raise PostGraphError(
                 f"Failed to initialize pgvector extension or embedding column for table '{table_name}': {e}"
@@ -605,7 +619,7 @@ class AsyncPostGraph(SharedLogic):
         self,
         table_name: str,
         table_ref: str,
-        data_table_ref: str,
+        data_table_ref: Optional[str],
         columns: Dict[str, int],
     ):
         """Add multiple named pgvector columns with HNSW indexes."""
@@ -619,12 +633,13 @@ class AsyncPostGraph(SharedLogic):
                 await self._execute_ddl(
                     f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_{col_name}" ON {table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
                 )
-                await self._execute_ddl(
-                    f'ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS "{col_name}" vector({dim});'
-                )
-                await self._execute_ddl(
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_{col_name}" ON {data_table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
-                )
+                if data_table_ref is not None:
+                    await self._execute_ddl(
+                        f'ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS "{col_name}" vector({dim});'
+                    )
+                    await self._execute_ddl(
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_{col_name}" ON {data_table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
+                    )
         except Exception as e:
             raise PostGraphError(f"Failed to add vector columns to table '{table_name}': {e}")
 
@@ -844,6 +859,7 @@ class AsyncPostGraph(SharedLogic):
             scoped._schema_cache = self._schema_cache
             scoped._promoted_cache = self._promoted_cache
             scoped._column_cache = self._col_cache_dict()
+            scoped._pg_supports_json_table = self._pg_supports_json_table
             tx = conn.transaction()
             await tx.start()
             try:
@@ -871,6 +887,92 @@ class AsyncPostGraph(SharedLogic):
                     ) from e
             finally:
                 scoped._poisoned = True
+
+        if self._is_pool:
+            async with self.connection.acquire() as conn:
+                async for scoped in _run(conn):
+                    yield scoped
+        else:
+            async for scoped in _run(self.connection):
+                yield scoped
+
+    @asynccontextmanager
+    async def reading(self, *, idle_in_transaction_timeout_ms: Optional[int] = None):
+        """Read-only session spanning several reads over a single connection & transaction.
+
+        Eliminates per-call pool checkout, ``BEGIN``/``COMMIT``, and custom
+        role-assuming overhead when an application needs to execute multiple
+        reads as one logical snapshot (for example, dashboard hydration).
+
+        When the underlying connection is not already inside a transaction,
+        opens a PostgreSQL ``READ ONLY`` transaction so accidental writes fail
+        loudly and all reads share a consistent snapshot. When the connection
+        is already inside an outer transaction (e.g., an RLS role-assuming pool
+        wrapper or an active :meth:`transaction`), reuses that connection and
+        transaction without issuing a nested ``SET TRANSACTION READ ONLY``.
+
+        The yielded client is poisoned when the block exits.
+        """
+        self._assert_usable()
+        ms = idle_in_transaction_timeout_ms
+        if ms is not None:
+            if isinstance(ms, bool) or not isinstance(ms, int) or ms <= 0:
+                raise ValueError(
+                    f"idle_in_transaction_timeout_ms must be a positive int, got {ms!r}."
+                )
+        if self.connection is None:
+            raise PostGraphError("reading() needs a connection: call connect() first.")
+
+        def _conn_in_tx(conn) -> bool:
+            cur = conn
+            for _ in range(4):
+                fn = getattr(cur, "is_in_transaction", None)
+                if callable(fn):
+                    return bool(fn())
+                nxt = getattr(cur, "_conn", None)
+                if nxt is None or nxt is cur:
+                    break
+                cur = nxt
+            return False
+
+        async def _run(conn):
+            scoped = AsyncPostGraph(connection_or_pool=conn, schema_per_realm=self.schema_per_realm)
+            scoped._schema_cache = self._schema_cache
+            scoped._promoted_cache = self._promoted_cache
+            scoped._column_cache = self._col_cache_dict()
+            scoped._pg_supports_json_table = self._pg_supports_json_table
+            if _conn_in_tx(conn):
+                try:
+                    if ms is not None:
+                        await conn.execute(
+                            f"SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'"
+                        )
+                    yield scoped
+                finally:
+                    scoped._poisoned = True
+            else:
+                tx = conn.transaction(readonly=True)
+                await tx.start()
+                try:
+                    if ms is not None:
+                        await conn.execute(
+                            f"SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'"
+                        )
+                    yield scoped
+                except BaseException:
+                    try:
+                        await tx.rollback()
+                    except Exception as rollback_error:  # noqa: BLE001
+                        logger.warning(
+                            "Rollback failed after an error in reading(); "
+                            "original exception is being re-raised: %s",
+                            rollback_error,
+                        )
+                    raise
+                else:
+                    await tx.commit()
+                finally:
+                    scoped._poisoned = True
 
         if self._is_pool:
             async with self.connection.acquire() as conn:
@@ -1153,8 +1255,10 @@ class AsyncPostGraph(SharedLogic):
         temporal_keys: Optional[Sequence[str]] = None,
         promoted_keys: Optional[Sequence[str]] = None,
         audited: bool = True,
+        history: bool = True,
+        gin_opclass: Optional[str] = "jsonb_ops",
     ):
-        """Create a new vertex table and its associated shadow audit table, indexes, and triggers.
+        """Create a new vertex table and its associated shadow tables, indexes, and triggers.
 
         ``audited=False`` skips the shadow audit table and its trigger, for
         tables whose every write does not need recording -- caches, scratch
@@ -1162,8 +1266,21 @@ class AsyncPostGraph(SharedLogic):
         it shadows. Re-running with ``audited=False`` on a table that was
         audited drops the trigger, so auditing genuinely stops; rows already
         recorded are left alone and removed only by :meth:`drop_audit_table`.
+
+        ``history=False`` skips creating the append-only ``{table_name}_data``
+        shadow table and its indexes (useful for tables that never call
+        ``add_vertex_data`` / ``get_vertex_data``).
+
+        ``temporal_keys=()`` omits the default ``t_created`` / ``t_expired``
+        generated columns and their indexes on non-temporal tables.
+
+        ``gin_opclass`` controls the default GIN index on ``payload``:
+        ``"jsonb_ops"`` (default), ``"jsonb_path_ops"`` (smaller & faster for
+        ``@>`` containment queries when ``?`` existence operators are not
+        indexed), or ``None`` to skip creating ``idx_{table_name}_payload``.
         """
         self._validate_identifier(table_name)
+        gin_opclass = self._validate_gin_opclass(gin_opclass)
         if self.schema_per_realm:
             if not realm:
                 raise PostGraphError(
@@ -1173,7 +1290,7 @@ class AsyncPostGraph(SharedLogic):
 
         table_ref = self._get_table_ref(table_name, realm)
         audit_table_ref = self._get_table_ref(f"{table_name}_audit", realm)
-        data_table_ref = self._get_table_ref(f"{table_name}_data", realm)
+        data_table_ref = self._get_table_ref(f"{table_name}_data", realm) if history else None
 
         # Resolve schema prefix for triggers/functions
         if self.schema_per_realm:
@@ -1290,44 +1407,52 @@ class AsyncPostGraph(SharedLogic):
             """
             await self._execute_ddl(audit_query)
 
-        # 3. Create append-only data table
-        data_query = f"""
-        CREATE TABLE IF NOT EXISTS {data_table_ref} (
-            data_id BIGSERIAL PRIMARY KEY,
-            realm TEXT NOT NULL,
-            id BIGINT NOT NULL,
-            space VARCHAR(255) DEFAULT 'default' NOT NULL,
-            payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-            timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
-        );
-        """
-        await self._execute_ddl(data_query)
-        await self._execute_ddl(
-            f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
-        )
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
-        )
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
-        )
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
-        )
+        # 3. Create append-only data table (unless history=False)
+        if history and data_table_ref is not None:
+            data_query = f"""
+            CREATE TABLE IF NOT EXISTS {data_table_ref} (
+                data_id BIGSERIAL PRIMARY KEY,
+                realm TEXT NOT NULL,
+                id BIGINT NOT NULL,
+                space VARCHAR(255) DEFAULT 'default' NOT NULL,
+                payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
+            );
+            """
+            await self._execute_ddl(data_query)
+            await self._execute_ddl(
+                f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
+            )
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
+            )
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
+            )
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
+            )
 
-        # 4. Add vector columns. This must run after the data table exists, since
-        # the embedding column is added to both the main and the data table.
+        # 4. Add vector columns. This must run after the data table exists (if
+        # history=True), since the embedding column is added to both tables.
         if vector_dim and vector_dim > 0:
             await self._add_vector_column(table_name, table_ref, data_table_ref, vector_dim)
         if vector_columns:
             await self._add_vector_columns(table_name, table_ref, data_table_ref, vector_columns)
-        self._record_vector_columns_created(realm, table_name, vector_dim, vector_columns)
-
-        # 5. Create GIN index on payload
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload);'
+        self._record_vector_columns_created(
+            realm, table_name, vector_dim, vector_columns, history=history
         )
+
+        # 5. Create GIN index on payload (unless gin_opclass=None)
+        if gin_opclass == "jsonb_ops":
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload);'
+            )
+        elif gin_opclass == "jsonb_path_ops":
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload jsonb_path_ops);'
+            )
 
         # 5. Create trigger for updated_at
         await self._execute_ddl(
@@ -1369,8 +1494,10 @@ class AsyncPostGraph(SharedLogic):
         temporal_keys: Optional[Sequence[str]] = None,
         promoted_keys: Optional[Sequence[str]] = None,
         audited: bool = True,
+        history: bool = True,
+        gin_opclass: Optional[str] = "jsonb_ops",
     ):
-        """Create a new edge table linking two vertex tables, plus shadow audit table and constraints.
+        """Create a new edge table linking two vertex tables, plus shadow tables and constraints.
 
         ``audited=False`` skips the shadow audit table and its trigger, for
         tables whose every write does not need recording -- caches, scratch
@@ -1379,6 +1506,15 @@ class AsyncPostGraph(SharedLogic):
         audited drops the trigger, so auditing genuinely stops; rows already
         recorded are left alone and removed only by :meth:`drop_audit_table`.
 
+        ``history=False`` skips creating the append-only ``{table_name}_data``
+        shadow table and its indexes.
+
+        ``temporal_keys=()`` omits the default ``t_created`` / ``t_expired``
+        generated columns and their indexes on non-temporal edge tables.
+
+        ``gin_opclass`` controls the default GIN index on ``payload``:
+        ``"jsonb_ops"`` (default), ``"jsonb_path_ops"``, or ``None``.
+
         When ``vector_dim`` is given, the edge table gains a pgvector ``embedding``
         column with an HNSW index, so relationships can be retrieved by semantic
         similarity the same way vertices are.
@@ -1386,6 +1522,7 @@ class AsyncPostGraph(SharedLogic):
         # Validate vertex table identifiers
         self._validate_identifier(from_vertex_table)
         self._validate_identifier(to_vertex_table)
+        gin_opclass = self._validate_gin_opclass(gin_opclass)
 
         # Determine effective edge table name: default is "{from}TO{to}" if not provided
         if not table_name:
@@ -1402,7 +1539,7 @@ class AsyncPostGraph(SharedLogic):
 
         table_ref = self._get_table_ref(table_name, realm)
         audit_table_ref = self._get_table_ref(f"{table_name}_audit", realm)
-        data_table_ref = self._get_table_ref(f"{table_name}_data", realm)
+        data_table_ref = self._get_table_ref(f"{table_name}_data", realm) if history else None
         from_vertex_ref = self._get_table_ref(from_vertex_table, realm)
         to_vertex_ref = self._get_table_ref(to_vertex_table, realm)
 
@@ -1480,46 +1617,57 @@ class AsyncPostGraph(SharedLogic):
             """
             await self._execute_ddl(audit_query)
 
-        # 3. Create append-only data table
-        data_query = f"""
-        CREATE TABLE IF NOT EXISTS {data_table_ref} (
-            data_id BIGSERIAL PRIMARY KEY,
-            realm TEXT NOT NULL,
-            id BIGINT NOT NULL,
-            space VARCHAR(255) DEFAULT 'default' NOT NULL,
-            payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-            timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
-        );
-        """
-        await self._execute_ddl(data_query)
-        await self._execute_ddl(
-            f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
-        )
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
-        )
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
-        )
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
-        )
+        # 3. Create append-only data table (unless history=False)
+        if history and data_table_ref is not None:
+            data_query = f"""
+            CREATE TABLE IF NOT EXISTS {data_table_ref} (
+                data_id BIGSERIAL PRIMARY KEY,
+                realm TEXT NOT NULL,
+                id BIGINT NOT NULL,
+                space VARCHAR(255) DEFAULT 'default' NOT NULL,
+                payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
+            );
+            """
+            await self._execute_ddl(data_query)
+            await self._execute_ddl(
+                f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
+            )
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
+            )
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
+            )
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
+            )
 
-        # 3a. Add vector columns, after both the main and data tables exist.
+        # 3a. Add vector columns, after the target table(s) exist.
         if vector_dim and vector_dim > 0:
             await self._add_vector_column(table_name, table_ref, data_table_ref, vector_dim)
         if vector_columns:
             await self._add_vector_columns(table_name, table_ref, data_table_ref, vector_columns)
-        self._record_vector_columns_created(realm, table_name, vector_dim, vector_columns)
+        self._record_vector_columns_created(
+            realm, table_name, vector_dim, vector_columns, history=history
+        )
 
-        # 3. Create indexes
+        # 3b. Create indexes (both outgoing from_id and incoming to_id, plus optional payload GIN)
+        await self._execute_ddl(
+            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_from" ON {table_ref} (realm, from_id);'
+        )
         await self._execute_ddl(
             f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_to" ON {table_ref} (realm, to_id);'
         )
-        await self._execute_ddl(
-            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload);'
-        )
+        if gin_opclass == "jsonb_ops":
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload);'
+            )
+        elif gin_opclass == "jsonb_path_ops":
+            await self._execute_ddl(
+                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload jsonb_path_ops);'
+            )
 
         # 4. Create trigger for updated_at
         await self._execute_ddl(
@@ -2217,6 +2365,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """Fetch a vertex by realm and id or uuid.
 
@@ -2236,6 +2385,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise VertexNotFoundError(
@@ -2253,6 +2403,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise VertexNotFoundError(
@@ -2269,7 +2420,14 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, v_id_int]
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
@@ -2293,9 +2451,7 @@ class AsyncPostGraph(SharedLogic):
                     id=str(row["id"]),
                     space=row.get("space") or "default",
                     fqid=row["fqid"],
-                    payload=row["payload"]
-                    if isinstance(row["payload"], dict)
-                    else json.loads(row["payload"]),
+                    payload=self._decode_payload(row["payload"], raw_payload),
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
                     table_name=table_name,
@@ -2324,15 +2480,20 @@ class AsyncPostGraph(SharedLogic):
         space: Optional[str] = None,
         limit: Optional[int] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
-        """Fetch all vertices in a realm, optionally filtered by space."""
+        """Fetch all vertices in a realm, optionally filtered by ``space`` or ``spaces``."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
@@ -2342,12 +2503,16 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm]
-            space_clause = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                space_clause = f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
 
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
 
             limit_clause = ""
@@ -2379,9 +2544,7 @@ class AsyncPostGraph(SharedLogic):
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -2400,79 +2563,56 @@ class AsyncPostGraph(SharedLogic):
         else:
             return await _op(self.connection)
 
-    async def get_vertices_multi_realm(
+    async def get_vertices_by_ids(
         self,
         table_name: str,
-        realms: List[str],
-        space: Optional[str] = None,
-        limit: Optional[int] = None,
+        realm: str,
+        vertex_ids: Sequence[Union[int, str]],
         *,
+        space: Optional[str] = None,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
-        """Fetch vertices across multiple realms."""
+        """Fetch multiple vertices by integer ID or FQID in a single ``id = ANY($2::bigint[])`` query."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        ids_int = list(dict.fromkeys(self._normalise_ids(vertex_ids)))
+        if not ids_int or space_mode == "empty":
+            return []
+        table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
-            if self.schema_per_realm:
-                parts = []
-                all_params: list = []
-                for r in realms:
-                    tref = self._get_table_ref(table_name, r)
-                    has_emb = (
-                        await self._table_has_embedding(conn, table_name, r)
-                        if include_embedding
-                        else False
-                    )
-                    base = len(all_params)
-                    all_params.append(r)
-                    space_clause = ""
-                    if space and space != RESERVED_SPACE_ALL:
-                        all_params.append(space)
-                        space_clause = f" AND (t.space = ${base + 2} OR (${base + 2} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-                    payload_expr = self._payload_select_expr_asyncpg(
-                        "t", inc_fields, exc_fields, all_params
-                    )
-                    emb_expr = self._embedding_select_clause("t", has_emb, union_branch=True)
-                    parts.append(
-                        f"SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr} FROM {tref} t WHERE t.realm = ${base + 1}{space_clause}"
-                    )
-                query = " UNION ALL ".join(parts) + " ORDER BY realm, id ASC"
-                if limit:
-                    all_params.append(limit)
-                    query += f" LIMIT ${len(all_params)}"
-                rows = await conn.fetch(query, *all_params)
-            else:
-                table_ref = self._get_table_ref(table_name, realms[0])
-                has_emb = (
-                    await self._table_has_embedding(conn, table_name, realms[0])
-                    if include_embedding
-                    else False
-                )
-                params: list = [realms]
-                space_clause = ""
-                if space and space != RESERVED_SPACE_ALL:
-                    params.append(space)
-                    space_clause = f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-                payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
-                emb_expr = self._embedding_select_clause("t", has_emb)
-                limit_clause = ""
-                if limit:
-                    params.append(limit)
-                    limit_clause = f" LIMIT ${len(params)}"
-                query = f"""
-                SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
-                       t.uuid::text AS uuid_text{emb_expr}
-                FROM {table_ref} t
-                WHERE t.realm = ANY($1::text[]){space_clause}
-                ORDER BY t.realm, t.id ASC{limit_clause}
-                """
-                rows = await conn.fetch(query, *params)
+            has_emb = (
+                await self._table_has_embedding(conn, table_name, realm)
+                if include_embedding
+                else False
+            )
+            params: list = [realm, ids_int]
+            space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
+            emb_expr = self._embedding_select_clause("t", has_emb)
+            query = f"""
+            SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
+                   t.uuid::text AS uuid_text{emb_expr}
+            FROM {table_ref} t
+            WHERE t.realm = $1 AND t.id = ANY($2::bigint[]){space_clause}
+            ORDER BY t.id ASC
+            """
             try:
+                rows = await conn.fetch(query, *params)
                 vertices = []
                 for row in rows:
                     emb = None
@@ -2488,9 +2628,7 @@ class AsyncPostGraph(SharedLogic):
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -2502,6 +2640,201 @@ class AsyncPostGraph(SharedLogic):
                 return vertices
             except asyncpg.UndefinedTableError:
                 raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
+
+        if self._is_pool:
+            async with self.connection.acquire() as conn:
+                return await _op(conn)
+        else:
+            return await _op(self.connection)
+
+    async def table_watermarks(
+        self,
+        tables: Sequence[str],
+        realm: str,
+        *,
+        space: Optional[str] = None,
+        spaces: Optional[Sequence[str]] = None,
+    ) -> Dict[str, TableWatermark]:
+        """Compute lightweight ``(row_count, max_id, max_updated_at)`` watermarks across tables in one query.
+
+        Executes a single ``UNION ALL`` aggregate query without reading JSONB
+        payloads, honoring row-level security (``FORCE RLS``) on every table.
+        """
+        if isinstance(tables, (str, bytes)):
+            raise PostGraphError(
+                "tables must be a sequence of table names, not a bare string."
+            )
+        table_list = list(dict.fromkeys(tables))
+        for tbl in table_list:
+            self._validate_identifier(tbl)
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if not table_list:
+            return {}
+        if space_mode == "empty":
+            return {
+                tbl: TableWatermark(row_count=0, max_id=None, max_updated_at=None)
+                for tbl in table_list
+            }
+
+        async def _op(conn):
+            params: list = [realm]
+            space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
+            branches = []
+            for tbl in table_list:
+                tref = self._get_table_ref(tbl, realm)
+                branches.append(
+                    f"SELECT '{tbl}'::text AS _tbl, "
+                    f"COUNT(*)::bigint AS row_count, "
+                    f"MAX(t.id)::bigint AS max_id, "
+                    f"MAX(t.updated_at) AS max_updated_at "
+                    f"FROM {tref} t "
+                    f"WHERE t.realm = $1{space_clause}"
+                )
+            query = " UNION ALL ".join(branches)
+            try:
+                rows = await conn.fetch(query, *params)
+            except asyncpg.UndefinedTableError as e:
+                raise TableNotFoundError(
+                    f"One or more tables in {table_list!r} do not exist: {e}"
+                )
+            by_name = {
+                row["_tbl"]: TableWatermark(
+                    row_count=int(row["row_count"]),
+                    max_id=int(row["max_id"]) if row["max_id"] is not None else None,
+                    max_updated_at=row["max_updated_at"],
+                )
+                for row in rows
+            }
+            return {
+                tbl: by_name.get(
+                    tbl, TableWatermark(row_count=0, max_id=None, max_updated_at=None)
+                )
+                for tbl in table_list
+            }
+
+        if self._is_pool:
+            async with self.connection.acquire() as conn:
+                return await _op(conn)
+        else:
+            return await _op(self.connection)
+
+    async def get_vertices_multi_realm(
+        self,
+        table_name: str,
+        realms: List[str],
+        space: Optional[str] = None,
+        limit: Optional[int] = None,
+        *,
+        spaces: Optional[Sequence[str]] = None,
+        payload_fields: Optional[Sequence[str]] = None,
+        exclude_payload_fields: Optional[Sequence[str]] = None,
+        include_embedding: bool = True,
+        raw_payload: bool = False,
+    ) -> List[Vertex]:
+        """Fetch vertices across multiple realms."""
+        self._validate_identifier(table_name)
+        inc_fields, exc_fields = self._validate_payload_projection(
+            payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
+        )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if not realms or space_mode == "empty":
+            return []
+
+        async def _op(conn):
+            supports_jt = self._conn_supports_json_table(conn)
+            if self.schema_per_realm:
+                parts = []
+                all_params: list = []
+                for r in realms:
+                    tref = self._get_table_ref(table_name, r)
+                    has_emb = (
+                        await self._table_has_embedding(conn, table_name, r)
+                        if include_embedding
+                        else False
+                    )
+                    all_params.append(r)
+                    realm_idx = len(all_params)
+                    space_clause = self._space_clause_asyncpg(
+                        "t", space_mode, space_val, all_params
+                    )
+                    payload_expr = self._payload_select_expr_asyncpg(
+                        "t",
+                        inc_fields,
+                        exc_fields,
+                        all_params,
+                        raw_payload=raw_payload,
+                        supports_json_table=supports_jt,
+                    )
+                    emb_expr = self._embedding_select_clause("t", has_emb, union_branch=True)
+                    parts.append(
+                        f"SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr} FROM {tref} t WHERE t.realm = ${realm_idx}{space_clause}"
+                    )
+                query = " UNION ALL ".join(parts) + " ORDER BY realm, id ASC"
+                if limit:
+                    all_params.append(limit)
+                    query += f" LIMIT ${len(all_params)}"
+                try:
+                    rows = await conn.fetch(query, *all_params)
+                except asyncpg.UndefinedTableError:
+                    raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
+            else:
+                table_ref = self._get_table_ref(table_name, realms[0])
+                has_emb = (
+                    await self._table_has_embedding(conn, table_name, realms[0])
+                    if include_embedding
+                    else False
+                )
+                params: list = [realms]
+                space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
+                payload_expr = self._payload_select_expr_asyncpg(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
+                emb_expr = self._embedding_select_clause("t", has_emb)
+                limit_clause = ""
+                if limit:
+                    params.append(limit)
+                    limit_clause = f" LIMIT ${len(params)}"
+                query = f"""
+                SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
+                       t.uuid::text AS uuid_text{emb_expr}
+                FROM {table_ref} t
+                WHERE t.realm = ANY($1::text[]){space_clause}
+                ORDER BY t.realm, t.id ASC{limit_clause}
+                """
+                try:
+                    rows = await conn.fetch(query, *params)
+                except asyncpg.UndefinedTableError:
+                    raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
+            vertices = []
+            for row in rows:
+                emb = None
+                if "embedding_text" in row and row["embedding_text"]:
+                    emb = [
+                        float(x)
+                        for x in row["embedding_text"].strip("[]").split(",")
+                        if x.strip()
+                    ]
+                vertices.append(
+                    Vertex(
+                        realm=row["realm"],
+                        id=str(row["id"]),
+                        space=row.get("space") or "default",
+                        fqid=row["fqid"],
+                        payload=self._decode_payload(row["payload"], raw_payload),
+                        created_at=row["created_at"],
+                        updated_at=row["updated_at"],
+                        table_name=table_name,
+                        embedding=emb,
+                        uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                        _client=self,
+                    )
+                )
+            return vertices
 
         if self._is_pool:
             async with self.connection.acquire() as conn:
@@ -2573,9 +2906,11 @@ class AsyncPostGraph(SharedLogic):
         realm: str,
         space: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """The most recently inserted row of a vertex table, or None if empty.
 
@@ -2593,12 +2928,14 @@ class AsyncPostGraph(SharedLogic):
             table_name,
             realm=realm,
             space=space,
+            spaces=spaces,
             order_by_column="id",
             descending=True,
             limit=1,
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
         return rows[0] if rows else None
 
@@ -2614,9 +2951,14 @@ class AsyncPostGraph(SharedLogic):
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
+        after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
+        before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
         """Find vertices whose payload matches the given key-value filters.
 
@@ -2625,31 +2967,25 @@ class AsyncPostGraph(SharedLogic):
         ``42`` matches ``42`` but not the string ``"42"``. Keys never enter the SQL text, so any JSON key is
         legal, and the comparison uses the payload GIN index.
 
-        Containment, not equality, for nested values: a filter of
-        ``{"tags": ["a"]}`` matches a payload whose ``tags`` is
-        ``["a", "b"]``. Scalar filters are unaffected.
+        *eq_filters* adds B-tree-aligned scalar equality predicates
+        (``(payload->>'k') = $N`` / ``((payload->>'k')::numeric) = $N::numeric``)
+        matching expression indexes created by :meth:`create_payload_index`.
 
-        ``None`` is rejected as a filter value because it is ambiguous. Use
-        :data:`post_graph.JSON_NULL` to match a key holding an explicit JSON
-        null, and :data:`post_graph.ABSENT` to match a key that is not present
-        --- those are different states, and each has its own name.
+        *after_cursor* / *before_cursor* perform keyset pagination using
+        ``(sort_expr, id)`` tuple comparisons (or scalar ``id`` when ordering by
+        ``id``), avoiding ``OFFSET`` scans.
 
-        *where* adds range predicates as ``(key, op, value)`` triples with ops
-        ``= != < <= > >= is_null not_null in``, ANDed with *filters*. Values
-        bind as parameters; int/float compare via ``(payload->>'k')::numeric``,
-        str compares as text (zero-padded sortable strings keep their text
-        ordering). ``is_null`` matches absent keys and JSON null alike. The
-        numeric cast raises on rows whose value is non-numeric text, so a key
-        compared numerically should hold numbers wherever it is present.
+        *spaces* filters multiple spaces in a single ``t.space = ANY($N::text[])``
+        query (mutually exclusive with *space*).
 
-        *order_by* sorts on a payload key (then ``id`` as a stable tie-break);
-        it compares numerically when a numeric *where* predicate references the
-        same key, and as text otherwise.
+        *raw_payload=True* returns UTF-8 JSON ``bytes`` on each vertex's
+        ``payload`` attribute without ``json.loads`` parsing overhead.
         """
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
         table_ref = self._get_table_ref(table_name, realm)
         if order_by is not None:
             self._validate_payload_key(order_by)
@@ -2659,18 +2995,12 @@ class AsyncPostGraph(SharedLogic):
                     "Pass order_by (a payload key) or order_by_column (a real column), not both."
                 )
             validate_order_column(order_by_column, VERTEX_ORDER_COLUMNS)
+        if space_mode == "empty":
+            return []
 
         async def _op(conn):
             params: list = [realm]
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                clauses += f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-            # Containment is what makes matching type-correct: str(True) is
-            # 'True' but payload->>'k' renders JSON true as 'true', so the
-            # previous per-key text comparison could never match a boolean.
-            # It also keeps every key out of the SQL text and lets the payload
-            # GIN index serve the lookup.
+            clauses = self._space_clause_asyncpg("t", space_mode, space_val, params)
             containment, absent_keys = self._prepare_filters(filters)
             if containment is not None:
                 params.append(containment)
@@ -2678,29 +3008,34 @@ class AsyncPostGraph(SharedLogic):
             for key in absent_keys:
                 params.append(key)
                 clauses += f" AND NOT jsonb_exists(t.payload, ${len(params)})"
+            clauses += self._compile_eq_filters_asyncpg(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
-            if order_by_column is not None:
-                # No payload accessor and no tie-break: a real column. For `id`
-                # this is a backwards walk of PRIMARY KEY (realm, id) --
-                # index-only -- so order_by_column="id", descending=True,
-                # limit=1 reads the newest row without touching the rest of the
-                # table, however large it has grown.
-                direction = "DESC" if descending else "ASC"
-                order_clause = f"ORDER BY t.{order_by_column} {direction}"
-            elif order_by is not None:
-                acc = f"t.payload->>'{order_by}'"
-                if order_by in numeric_keys:
-                    acc = f"({acc})::numeric"
-                order_clause = f"ORDER BY {acc} {'DESC' if descending else 'ASC'}, t.id ASC"
-            else:
-                order_clause = "ORDER BY t.id ASC"
+            cursor_sql, order_clause = self._compile_order_and_cursors_asyncpg(
+                order_by=order_by,
+                order_by_column=order_by_column,
+                descending=descending,
+                numeric_keys=numeric_keys,
+                after_cursor=after_cursor,
+                before_cursor=before_cursor,
+                params=params,
+            )
+            clauses += cursor_sql
             has_emb = (
                 await self._table_has_embedding(conn, table_name, realm)
                 if include_embedding
                 else False
             )
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             limit_clause = ""
             if limit:
@@ -2730,9 +3065,7 @@ class AsyncPostGraph(SharedLogic):
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -2758,6 +3091,9 @@ class AsyncPostGraph(SharedLogic):
         filters: Optional[Dict[str, Any]] = None,
         space: Optional[str] = None,
         where: Optional[List[tuple]] = None,
+        *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """COUNT(*) under the same predicates as :meth:`find_vertices`.
 
@@ -2765,14 +3101,14 @@ class AsyncPostGraph(SharedLogic):
         the number and not the rows; this transfers neither rows nor payloads.
         """
         self._validate_identifier(table_name)
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return 0
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: list = [realm]
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                clauses += f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_asyncpg("t", space_mode, space_val, params)
             containment, absent_keys = self._prepare_filters(filters)
             if containment is not None:
                 params.append(containment)
@@ -2780,6 +3116,9 @@ class AsyncPostGraph(SharedLogic):
             for key in absent_keys:
                 params.append(key)
                 clauses += f" AND NOT jsonb_exists(t.payload, ${len(params)})"
+            clauses += self._compile_eq_filters_asyncpg(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, _ = self._compile_where(where, params)
             clauses += where_sql
             try:
@@ -2803,17 +3142,20 @@ class AsyncPostGraph(SharedLogic):
         space: Optional[str] = None,
         relation_type: Optional[str] = None,
         where: Optional[List[tuple]] = None,
+        *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """COUNT(*) over edges under the same predicates as :meth:`find_edges`."""
         self._validate_identifier(table_name)
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return 0
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: list = [realm]
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                clauses += f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_asyncpg("t", space_mode, space_val, params)
             if relation_type:
                 params.append(relation_type)
                 clauses += f" AND t.relation_type = ${len(params)}"
@@ -2824,6 +3166,9 @@ class AsyncPostGraph(SharedLogic):
             for key in absent_keys:
                 params.append(key)
                 clauses += f" AND NOT jsonb_exists(t.payload, ${len(params)})"
+            clauses += self._compile_eq_filters_asyncpg(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, _ = self._compile_where(where, params)
             clauses += where_sql
             try:
@@ -2863,14 +3208,12 @@ class AsyncPostGraph(SharedLogic):
                 "entire realm use delete_realm, which is explicit about it."
             )
         self._validate_identifier(table_name)
+        space_mode, space_val = self._resolve_space_filter(space, None)
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: list = [realm]
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                clauses += f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_asyncpg("t", space_mode, space_val, params)
             where_sql, _ = self._compile_where(where, params)
             clauses += where_sql
             try:
@@ -2996,6 +3339,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """Fetch a vertex record by its UUID.
 
@@ -3015,7 +3359,14 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, uuid_str]
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
@@ -3039,9 +3390,7 @@ class AsyncPostGraph(SharedLogic):
                     id=str(row["id"]),
                     space=row.get("space") or "default",
                     fqid=row["fqid"],
-                    payload=row["payload"]
-                    if isinstance(row["payload"], dict)
-                    else json.loads(row["payload"]),
+                    payload=self._decode_payload(row["payload"], raw_payload),
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
                     table_name=table_name,
@@ -3078,9 +3427,11 @@ class AsyncPostGraph(SharedLogic):
         column_name: str = "embedding",
         where: Optional[List[tuple]] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Tuple[Vertex, float]]:
         """Perform vector similarity search on vertex embeddings using pgvector.
 
@@ -3106,6 +3457,7 @@ class AsyncPostGraph(SharedLogic):
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
         col = f'"{column_name}"'
         table_ref = self._get_table_ref(table_name, realm)
         data_table_ref = self._get_table_ref(f"{table_name}_data", realm)
@@ -3125,30 +3477,30 @@ class AsyncPostGraph(SharedLogic):
                 "vector_search(where=...) is supported for the 'main' scope "
                 "only; filtering the data/both scopes is not implemented."
             )
-
-        effective_space = space if space and space != RESERVED_SPACE_ALL else None
+        if space_mode == "empty":
+            return []
 
         async def _op(conn):
             fetch_args: list = [realm, vec_str, top_k]
-            space_filter = ""
-            space_filter_d = ""
-            space_filter_combined = ""
-            if effective_space:
-                fetch_args.append(effective_space)
-                sp_idx = len(fetch_args)
-                space_filter = (
-                    f" AND v.space = ${sp_idx}" if scope in ("data", "both") else f" AND t.space = ${sp_idx}"
-                )
-                space_filter_d = f" AND d.space = ${sp_idx}"
-                space_filter_combined = f" AND space = ${sp_idx}"
+            supports_jt = self._conn_supports_json_table(conn)
 
             if scope == "data":
+                space_filter_d = self._space_clause_asyncpg(
+                    "d", space_mode, space_val, fetch_args
+                )
                 has_emb = (
                     await self._table_has_column(conn, table_name, realm, column_name)
                     if include_embedding
                     else False
                 )
-                payload_expr = self._payload_select_expr_asyncpg("v", inc_fields, exc_fields, fetch_args)
+                payload_expr = self._payload_select_expr_asyncpg(
+                    "v",
+                    inc_fields,
+                    exc_fields,
+                    fetch_args,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause("v", has_emb, column_name=column_name)
                 query = f"""
                 WITH best AS (
@@ -3166,7 +3518,17 @@ class AsyncPostGraph(SharedLogic):
                 LIMIT $3
                 """
             elif scope == "both":
-                payload_expr = self._payload_select_expr_asyncpg("v", inc_fields, exc_fields, fetch_args)
+                space_filter_combined = self._space_clause_asyncpg(
+                    "", space_mode, space_val, fetch_args
+                )
+                payload_expr = self._payload_select_expr_asyncpg(
+                    "v",
+                    inc_fields,
+                    exc_fields,
+                    fetch_args,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause(
                     "v", include_embedding, column_name=column_name
                 )
@@ -3196,8 +3558,18 @@ class AsyncPostGraph(SharedLogic):
                 LIMIT $3
                 """
             else:
+                space_filter = self._space_clause_asyncpg(
+                    "t", space_mode, space_val, fetch_args
+                )
                 where_sql, _nk = self._compile_where(where, fetch_args)
-                payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, fetch_args)
+                payload_expr = self._payload_select_expr_asyncpg(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    fetch_args,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause(
                     "t", include_embedding, column_name=column_name
                 )
@@ -3233,9 +3605,7 @@ class AsyncPostGraph(SharedLogic):
                     id=str(r["id"]),
                     space=r.get("space") or "default",
                     fqid=r["fqid"],
-                    payload=r["payload"]
-                    if isinstance(r["payload"], dict)
-                    else json.loads(r["payload"]),
+                    payload=self._decode_payload(r["payload"], raw_payload),
                     created_at=r["created_at"],
                     updated_at=r["updated_at"],
                     table_name=table_name,
@@ -3264,9 +3634,11 @@ class AsyncPostGraph(SharedLogic):
         relation_type: Optional[str] = None,
         column_name: str = "embedding",
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Tuple[Edge, float]]:
         """Perform vector similarity search over edge embeddings using pgvector.
 
@@ -3280,6 +3652,9 @@ class AsyncPostGraph(SharedLogic):
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         col = f'"{column_name}"'
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in query_vector)}]"
@@ -3290,30 +3665,32 @@ class AsyncPostGraph(SharedLogic):
         elif distance_metric == "inner_product":
             op = "<#>"
 
-        effective_space = space if space and space != RESERVED_SPACE_ALL else None
-        fetch_args: List[Any] = [realm, vec_str, top_k]
-        filters = ""
-        if effective_space:
-            fetch_args.append(effective_space)
-            filters += f" AND t.space = ${len(fetch_args)}"
-        if relation_type:
-            fetch_args.append(relation_type)
-            filters += f" AND t.relation_type = ${len(fetch_args)}"
-
-        payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, fetch_args)
-        emb_expr = self._embedding_select_clause("t", include_embedding, column_name=column_name)
-
-        query = f"""
-        SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
-               {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr},
-               (t.{col} {op} $2::vector) AS distance
-        FROM {table_ref} t
-        WHERE t.realm = $1 AND t.{col} IS NOT NULL{filters}
-        ORDER BY t.{col} {op} $2::vector ASC
-        LIMIT $3
-        """
-
         async def _op(conn):
+            fetch_args: List[Any] = [realm, vec_str, top_k]
+            filters = self._space_clause_asyncpg("t", space_mode, space_val, fetch_args)
+            if relation_type:
+                fetch_args.append(relation_type)
+                filters += f" AND t.relation_type = ${len(fetch_args)}"
+
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                fetch_args,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
+            emb_expr = self._embedding_select_clause("t", include_embedding, column_name=column_name)
+
+            query = f"""
+            SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
+                   {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr},
+                   (t.{col} {op} $2::vector) AS distance
+            FROM {table_ref} t
+            WHERE t.realm = $1 AND t.{col} IS NOT NULL{filters}
+            ORDER BY t.{col} {op} $2::vector ASC
+            LIMIT $3
+            """
             try:
                 rows = await conn.fetch(query, *fetch_args)
             except asyncpg.UndefinedTableError:
@@ -3340,9 +3717,7 @@ class AsyncPostGraph(SharedLogic):
                     relation_type=r["relation_type"],
                     space=r.get("space") or "default",
                     fqid=r["fqid"],
-                    payload=r["payload"]
-                    if isinstance(r["payload"], dict)
-                    else json.loads(r["payload"]),
+                    payload=self._decode_payload(r["payload"], raw_payload),
                     embedding=emb,
                     created_at=r["created_at"],
                     updated_at=r["updated_at"],
@@ -3390,9 +3765,11 @@ class AsyncPostGraph(SharedLogic):
         limit: int = 20,
         space: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
         """Full-text search on vertex payload fields using tsvector/tsquery.
 
@@ -3403,6 +3780,9 @@ class AsyncPostGraph(SharedLogic):
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         if fields:
@@ -3421,11 +3801,15 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, query, limit]
-            space_clause = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                space_clause = f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             sql = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
@@ -3454,9 +3838,7 @@ class AsyncPostGraph(SharedLogic):
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -3485,9 +3867,11 @@ class AsyncPostGraph(SharedLogic):
         limit: int = 20,
         space: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
         """Full-text search on edge payload fields using tsvector/tsquery.
 
@@ -3498,6 +3882,9 @@ class AsyncPostGraph(SharedLogic):
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         if fields:
@@ -3516,11 +3903,15 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, query, limit]
-            space_clause = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                space_clause = f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             sql = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id,
@@ -3553,9 +3944,7 @@ class AsyncPostGraph(SharedLogic):
                             to_id=str(row["to_id"]),
                             relation_type=row["relation_type"],
                             space=row.get("space") or "default",
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -3911,6 +4300,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Edge]:
         """Fetch an edge by realm and id or uuid.
 
@@ -3930,6 +4320,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise EdgeNotFoundError(
@@ -3946,7 +4337,14 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, e_str]
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
@@ -3973,6 +4371,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise EdgeNotFoundError(
@@ -3991,9 +4390,7 @@ class AsyncPostGraph(SharedLogic):
             to_id=str(row["to_id"]),
             relation_type=row["relation_type"],
             space=row.get("space") or "default",
-            payload=row["payload"]
-            if isinstance(row["payload"], dict)
-            else json.loads(row["payload"]),
+            payload=self._decode_payload(row["payload"], raw_payload),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             table_name=table_name,
@@ -4012,6 +4409,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Edge]:
         """Fetch an edge record by its UUID.
 
@@ -4031,7 +4429,14 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, uuid_str]
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
@@ -4056,9 +4461,7 @@ class AsyncPostGraph(SharedLogic):
                     to_id=str(row["to_id"]),
                     relation_type=row["relation_type"],
                     space=row.get("space") or "default",
-                    payload=row["payload"]
-                    if isinstance(row["payload"], dict)
-                    else json.loads(row["payload"]),
+                    payload=self._decode_payload(row["payload"], raw_payload),
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
                     table_name=table_name,
@@ -4090,15 +4493,20 @@ class AsyncPostGraph(SharedLogic):
         limit: Optional[int] = None,
         relation_type: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
-        """Fetch all edges in a realm, optionally filtered by space and relation_type."""
+        """Fetch all edges in a realm, optionally filtered by space(s) and relation_type."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
@@ -4108,15 +4516,19 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm]
-            filters = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                filters += f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            filters = self._space_clause_asyncpg("t", space_mode, space_val, params)
             if relation_type:
                 params.append(relation_type)
                 filters += f" AND t.relation_type = ${len(params)}"
 
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
 
             limit_clause = ""
@@ -4152,9 +4564,99 @@ class AsyncPostGraph(SharedLogic):
                             to_id=str(row["to_id"]),
                             relation_type=row["relation_type"],
                             space=row.get("space") or "default",
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
+                            created_at=row["created_at"],
+                            updated_at=row["updated_at"],
+                            table_name=table_name,
+                            embedding=emb,
+                            uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            _client=self,
+                        )
+                    )
+                return edges
+            except asyncpg.UndefinedTableError:
+                raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
+
+        if self._is_pool:
+            async with self.connection.acquire() as conn:
+                return await _op(conn)
+        else:
+            return await _op(self.connection)
+
+    async def get_edges_by_ids(
+        self,
+        table_name: str,
+        realm: str,
+        edge_ids: Sequence[Union[int, str]],
+        *,
+        space: Optional[str] = None,
+        spaces: Optional[Sequence[str]] = None,
+        relation_type: Optional[str] = None,
+        payload_fields: Optional[Sequence[str]] = None,
+        exclude_payload_fields: Optional[Sequence[str]] = None,
+        include_embedding: bool = True,
+        raw_payload: bool = False,
+    ) -> List[Edge]:
+        """Fetch multiple edges by integer ID or FQID in a single ``id = ANY($2::bigint[])`` query."""
+        self._validate_identifier(table_name)
+        inc_fields, exc_fields = self._validate_payload_projection(
+            payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
+        )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        ids_int = list(dict.fromkeys(self._normalise_ids(edge_ids)))
+        if not ids_int or space_mode == "empty":
+            return []
+        table_ref = self._get_table_ref(table_name, realm)
+
+        async def _op(conn):
+            has_emb = (
+                await self._table_has_embedding(conn, table_name, realm)
+                if include_embedding
+                else False
+            )
+            params: list = [realm, ids_int]
+            filters = self._space_clause_asyncpg("t", space_mode, space_val, params)
+            if relation_type:
+                params.append(relation_type)
+                filters += f" AND t.relation_type = ${len(params)}"
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
+            emb_expr = self._embedding_select_clause("t", has_emb)
+            query = f"""
+            SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id,
+                   t.relation_type, {payload_expr}, t.created_at, t.updated_at,
+                   t.uuid::text AS uuid_text{emb_expr}
+            FROM {table_ref} t
+            WHERE t.realm = $1 AND t.id = ANY($2::bigint[]){filters}
+            ORDER BY t.id ASC
+            """
+            try:
+                rows = await conn.fetch(query, *params)
+                edges = []
+                for row in rows:
+                    emb = None
+                    if "embedding_text" in row and row["embedding_text"]:
+                        emb = [
+                            float(x)
+                            for x in row["embedding_text"].strip("[]").split(",")
+                            if x.strip()
+                        ]
+                    edges.append(
+                        Edge(
+                            realm=row["realm"],
+                            id=str(row["id"]),
+                            fqid=row["fqid"],
+                            from_id=str(row["from_id"]),
+                            to_id=str(row["to_id"]),
+                            relation_type=row["relation_type"],
+                            space=row.get("space") or "default",
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -4181,17 +4683,23 @@ class AsyncPostGraph(SharedLogic):
         limit: Optional[int] = None,
         relation_type: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
         """Fetch edges across multiple realms."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if not realms or space_mode == "empty":
+            return []
 
         async def _op(conn):
+            supports_jt = self._conn_supports_json_table(conn)
             if self.schema_per_realm:
                 parts = []
                 all_params: list = []
@@ -4202,27 +4710,32 @@ class AsyncPostGraph(SharedLogic):
                         if include_embedding
                         else False
                     )
-                    base = len(all_params)
                     all_params.append(r)
-                    extra = ""
-                    if space and space != RESERVED_SPACE_ALL:
-                        all_params.append(space)
-                        extra += f" AND (t.space = ${base + 2} OR (${base + 2} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+                    realm_idx = len(all_params)
+                    extra = self._space_clause_asyncpg("t", space_mode, space_val, all_params)
                     if relation_type:
                         all_params.append(relation_type)
                         extra += f" AND t.relation_type = ${len(all_params)}"
                     payload_expr = self._payload_select_expr_asyncpg(
-                        "t", inc_fields, exc_fields, all_params
+                        "t",
+                        inc_fields,
+                        exc_fields,
+                        all_params,
+                        raw_payload=raw_payload,
+                        supports_json_table=supports_jt,
                     )
                     emb_expr = self._embedding_select_clause("t", has_emb, union_branch=True)
                     parts.append(
-                        f"SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type, {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr} FROM {tref} t WHERE t.realm = ${base + 1}{extra}"
+                        f"SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type, {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr} FROM {tref} t WHERE t.realm = ${realm_idx}{extra}"
                     )
                 query = " UNION ALL ".join(parts) + " ORDER BY realm, id ASC"
                 if limit:
                     all_params.append(limit)
                     query += f" LIMIT ${len(all_params)}"
-                rows = await conn.fetch(query, *all_params)
+                try:
+                    rows = await conn.fetch(query, *all_params)
+                except asyncpg.UndefinedTableError:
+                    raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
             else:
                 table_ref = self._get_table_ref(table_name, realms[0])
                 has_emb = (
@@ -4231,14 +4744,18 @@ class AsyncPostGraph(SharedLogic):
                     else False
                 )
                 params: list = [realms]
-                extra = ""
-                if space and space != RESERVED_SPACE_ALL:
-                    params.append(space)
-                    extra += f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+                extra = self._space_clause_asyncpg("t", space_mode, space_val, params)
                 if relation_type:
                     params.append(relation_type)
                     extra += f" AND t.relation_type = ${len(params)}"
-                payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+                payload_expr = self._payload_select_expr_asyncpg(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause("t", has_emb)
                 limit_clause = ""
                 if limit:
@@ -4252,40 +4769,38 @@ class AsyncPostGraph(SharedLogic):
                 WHERE t.realm = ANY($1::text[]){extra}
                 ORDER BY t.realm, t.id ASC{limit_clause}
                 """
-                rows = await conn.fetch(query, *params)
-            try:
-                edges = []
-                for row in rows:
-                    emb = None
-                    if "embedding_text" in row and row["embedding_text"]:
-                        emb = [
-                            float(x)
-                            for x in row["embedding_text"].strip("[]").split(",")
-                            if x.strip()
-                        ]
-                    edges.append(
-                        Edge(
-                            realm=row["realm"],
-                            id=str(row["id"]),
-                            fqid=row["fqid"],
-                            from_id=str(row["from_id"]),
-                            to_id=str(row["to_id"]),
-                            relation_type=row["relation_type"],
-                            space=row.get("space") or "default",
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
-                            created_at=row["created_at"],
-                            updated_at=row["updated_at"],
-                            table_name=table_name,
-                            embedding=emb,
-                            uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
-                            _client=self,
-                        )
+                try:
+                    rows = await conn.fetch(query, *params)
+                except asyncpg.UndefinedTableError:
+                    raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
+            edges = []
+            for row in rows:
+                emb = None
+                if "embedding_text" in row and row["embedding_text"]:
+                    emb = [
+                        float(x)
+                        for x in row["embedding_text"].strip("[]").split(",")
+                        if x.strip()
+                    ]
+                edges.append(
+                    Edge(
+                        realm=row["realm"],
+                        id=str(row["id"]),
+                        fqid=row["fqid"],
+                        from_id=str(row["from_id"]),
+                        to_id=str(row["to_id"]),
+                        relation_type=row["relation_type"],
+                        space=row.get("space") or "default",
+                        payload=self._decode_payload(row["payload"], raw_payload),
+                        created_at=row["created_at"],
+                        updated_at=row["updated_at"],
+                        table_name=table_name,
+                        embedding=emb,
+                        uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                        _client=self,
                     )
-                return edges
-            except asyncpg.UndefinedTableError:
-                raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
+                )
+            return edges
 
         if self._is_pool:
             async with self.connection.acquire() as conn:
@@ -4306,13 +4821,20 @@ class AsyncPostGraph(SharedLogic):
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
+        after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
+        before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
         """Find edges whose payload matches the given key-value filters.
 
-        Matching is by JSONB containment; *where*, *order_by* and *descending*
+        Matching is by JSONB containment; *eq_filters*, *where*, *order_by*,
+        *order_by_column*, *descending*, *after_cursor*, *before_cursor*,
+        *spaces*, *payload_fields*, *exclude_payload_fields*, and *raw_payload*
         behave exactly as on :meth:`find_vertices`. Optional *relation_type*
         further restricts results.
         """
@@ -4320,6 +4842,7 @@ class AsyncPostGraph(SharedLogic):
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
         if order_by is not None:
             self._validate_payload_key(order_by)
         if order_by_column is not None:
@@ -4328,14 +4851,13 @@ class AsyncPostGraph(SharedLogic):
                     "Pass order_by (a payload key) or order_by_column (a real column), not both."
                 )
             validate_order_column(order_by_column, EDGE_ORDER_COLUMNS)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: list = [realm]
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params.append(space)
-                clauses += f" AND (t.space = ${len(params)} OR (${len(params)} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_asyncpg("t", space_mode, space_val, params)
             if relation_type:
                 params.append(relation_type)
                 clauses += f" AND t.relation_type = ${len(params)}"
@@ -4346,29 +4868,34 @@ class AsyncPostGraph(SharedLogic):
             for key in absent_keys:
                 params.append(key)
                 clauses += f" AND NOT jsonb_exists(t.payload, ${len(params)})"
+            clauses += self._compile_eq_filters_asyncpg(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
-            if order_by_column is not None:
-                # No payload accessor and no tie-break: a real column. For `id`
-                # this is a backwards walk of PRIMARY KEY (realm, id) --
-                # index-only -- so order_by_column="id", descending=True,
-                # limit=1 reads the newest row without touching the rest of the
-                # table, however large it has grown.
-                direction = "DESC" if descending else "ASC"
-                order_clause = f"ORDER BY t.{order_by_column} {direction}"
-            elif order_by is not None:
-                acc = f"t.payload->>'{order_by}'"
-                if order_by in numeric_keys:
-                    acc = f"({acc})::numeric"
-                order_clause = f"ORDER BY {acc} {'DESC' if descending else 'ASC'}, t.id ASC"
-            else:
-                order_clause = "ORDER BY t.id ASC"
+            cursor_sql, order_clause = self._compile_order_and_cursors_asyncpg(
+                order_by=order_by,
+                order_by_column=order_by_column,
+                descending=descending,
+                numeric_keys=numeric_keys,
+                after_cursor=after_cursor,
+                before_cursor=before_cursor,
+                params=params,
+            )
+            clauses += cursor_sql
             has_emb = (
                 await self._table_has_embedding(conn, table_name, realm)
                 if include_embedding
                 else False
             )
-            payload_expr = self._payload_select_expr_asyncpg("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             limit_clause = ""
             if limit:
@@ -4402,9 +4929,7 @@ class AsyncPostGraph(SharedLogic):
                             to_id=str(row["to_id"]),
                             relation_type=row["relation_type"],
                             space=row.get("space") or "default",
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -5273,38 +5798,44 @@ class AsyncPostGraph(SharedLogic):
                     f"was not stored. Recreate '{table_name}' with a vector_dim to enable it."
                 )
 
-            if vec_str and has_emb:
-                if timestamp:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload, timestamp, embedding)
-                    VALUES ($1, $2, $3::jsonb, $4, $5::vector)
-                    RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
-                    """
-                    row = await conn.fetchrow(
-                        query, realm, v_id_int, payload_json, timestamp, vec_str
-                    )
+            try:
+                if vec_str and has_emb:
+                    if timestamp:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload, timestamp, embedding)
+                        VALUES ($1, $2, $3::jsonb, $4, $5::vector)
+                        RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
+                        """
+                        row = await conn.fetchrow(
+                            query, realm, v_id_int, payload_json, timestamp, vec_str
+                        )
+                    else:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload, embedding)
+                        VALUES ($1, $2, $3::jsonb, $4::vector)
+                        RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
+                        """
+                        row = await conn.fetchrow(query, realm, v_id_int, payload_json, vec_str)
                 else:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload, embedding)
-                    VALUES ($1, $2, $3::jsonb, $4::vector)
-                    RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
-                    """
-                    row = await conn.fetchrow(query, realm, v_id_int, payload_json, vec_str)
-            else:
-                if timestamp:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload, timestamp)
-                    VALUES ($1, $2, $3::jsonb, $4)
-                    RETURNING data_id, realm, id, payload, timestamp
-                    """
-                    row = await conn.fetchrow(query, realm, v_id_int, payload_json, timestamp)
-                else:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload)
-                    VALUES ($1, $2, $3::jsonb)
-                    RETURNING data_id, realm, id, payload, timestamp
-                    """
-                    row = await conn.fetchrow(query, realm, v_id_int, payload_json)
+                    if timestamp:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload, timestamp)
+                        VALUES ($1, $2, $3::jsonb, $4)
+                        RETURNING data_id, realm, id, payload, timestamp
+                        """
+                        row = await conn.fetchrow(query, realm, v_id_int, payload_json, timestamp)
+                    else:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload)
+                        VALUES ($1, $2, $3::jsonb)
+                        RETURNING data_id, realm, id, payload, timestamp
+                        """
+                        row = await conn.fetchrow(query, realm, v_id_int, payload_json)
+            except asyncpg.UndefinedTableError:
+                raise TableNotFoundError(
+                    f"Data table '{table_name}_data' does not exist "
+                    f"(was '{table_name}' created with history=False?)."
+                )
 
             emb = None
             if "embedding_text" in row and row["embedding_text"]:
@@ -5333,6 +5864,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[DataRecord]:
         """Fetch append-only data records for a vertex sorted by timestamp descending."""
         self._validate_identifier(table_name)
@@ -5350,7 +5882,14 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, v_id_int]
-            payload_expr = self._payload_select_expr_asyncpg("d", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "d",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("d", has_emb)
             limit_clause = ""
             if limit and limit > 0:
@@ -5363,7 +5902,13 @@ class AsyncPostGraph(SharedLogic):
             ORDER BY d.timestamp DESC, d.data_id DESC
             {limit_clause}
             """
-            rows = await conn.fetch(query, *params)
+            try:
+                rows = await conn.fetch(query, *params)
+            except asyncpg.UndefinedTableError:
+                raise TableNotFoundError(
+                    f"Data table '{table_name}_data' does not exist "
+                    f"(was '{table_name}' created with history=False?)."
+                )
             results = []
             for r in rows:
                 emb = None
@@ -5376,9 +5921,7 @@ class AsyncPostGraph(SharedLogic):
                         data_id=str(r["data_id"]),
                         realm=r["realm"],
                         id=str(r["id"]),
-                        payload=r["payload"]
-                        if isinstance(r["payload"], dict)
-                        else json.loads(r["payload"]),
+                        payload=self._decode_payload(r["payload"], raw_payload),
                         timestamp=r["timestamp"],
                         embedding=emb,
                     )
@@ -5400,6 +5943,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Fetch the latest append-only data record (version) for a vertex."""
         records = await self.get_vertex_data(
@@ -5410,6 +5954,7 @@ class AsyncPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
         return records[0] if records else None
 
@@ -5422,6 +5967,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Query a specific data entry / version by its sequential data_id."""
         self._validate_identifier(table_name)
@@ -5439,14 +5985,27 @@ class AsyncPostGraph(SharedLogic):
                 else False
             )
             params: list = [realm, d_id_int]
-            payload_expr = self._payload_select_expr_asyncpg("d", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_asyncpg(
+                "d",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("d", has_emb)
             query = f"""
             SELECT d.data_id, d.realm, d.id, {payload_expr}, d.timestamp{emb_expr}
             FROM {data_table_ref} d
             WHERE d.realm = $1 AND d.data_id = $2
             """
-            r = await conn.fetchrow(query, *params)
+            try:
+                r = await conn.fetchrow(query, *params)
+            except asyncpg.UndefinedTableError:
+                raise TableNotFoundError(
+                    f"Data table '{table_name}_data' does not exist "
+                    f"(was '{table_name}' created with history=False?)."
+                )
             if not r:
                 return None
             emb = None
@@ -5456,7 +6015,7 @@ class AsyncPostGraph(SharedLogic):
                 data_id=str(r["data_id"]),
                 realm=r["realm"],
                 id=str(r["id"]),
-                payload=r["payload"] if isinstance(r["payload"], dict) else json.loads(r["payload"]),
+                payload=self._decode_payload(r["payload"], raw_payload),
                 timestamp=r["timestamp"],
                 embedding=emb,
             )
@@ -5498,6 +6057,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[DataRecord]:
         """Fetch append-only data records for an edge sorted by timestamp descending."""
         return await self.get_vertex_data(
@@ -5508,6 +6068,7 @@ class AsyncPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_latest_edge_data(
@@ -5519,6 +6080,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Fetch the latest append-only data record for an edge."""
         return await self.get_latest_vertex_data(
@@ -5528,6 +6090,7 @@ class AsyncPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_edge_data_by_id(
@@ -5539,6 +6102,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Query a specific data entry by its sequential data_id for an edge."""
         return await self.get_vertex_data_by_id(
@@ -5548,4 +6112,5 @@ class AsyncPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )

@@ -19,14 +19,22 @@ from post_graph.errors import (
     UniqueConstraintError,
     VertexNotFoundError,
 )
-from post_graph.models import ABSENT, JSON_NULL, Edge, TraversalStep, Vertex
+from post_graph.models import (
+    ABSENT,
+    JSON_NULL,
+    DataRecord,
+    Edge,
+    TableWatermark,
+    TraversalStep,
+    Vertex,
+)
 
 try:
     from post_graph.client_sqlalchemy import SQLAlchemyPostGraph
 except ImportError:
     SQLAlchemyPostGraph = None
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 __all__ = [
     "JSON_NULL",
@@ -53,6 +61,8 @@ __all__ = [
     "CommitFailedError",
     "Vertex",
     "Edge",
+    "DataRecord",
+    "TableWatermark",
     "TraversalStep",
     "AsyncPostGraph",
     "SQLAlchemyPostGraph",

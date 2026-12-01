@@ -1,6 +1,37 @@
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+
+def _payload_for_dict(payload: Union[Dict[str, Any], bytes]) -> Dict[str, Any]:
+    """Ensure ``to_dict()`` returns a JSON-serializable dict even when loaded with ``raw_payload=True``."""
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        return json.loads(bytes(payload).decode("utf-8"))
+    return payload
+
+
+@dataclass(frozen=True)
+class TableWatermark:
+    """Lightweight per-table change digest returned by ``table_watermarks()``.
+
+    Computed in a single read-only ``UNION ALL`` over ``COUNT(*)``, ``MAX(id)``,
+    and ``MAX(updated_at)`` without reading any JSONB payloads.
+    """
+
+    row_count: int
+    max_id: Optional[int] = None
+    max_updated_at: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert the TableWatermark to a JSON-serializable dictionary."""
+        return {
+            "row_count": self.row_count,
+            "max_id": self.max_id,
+            "max_updated_at": (
+                self.max_updated_at.isoformat() if self.max_updated_at else None
+            ),
+        }
 
 
 @dataclass
@@ -8,7 +39,7 @@ class Vertex:
     realm: str
     id: str
     space: Optional[str] = "default"
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: Union[Dict[str, Any], bytes] = field(default_factory=dict)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     table_name: Optional[str] = None
@@ -30,7 +61,7 @@ class Vertex:
             "space": self.space,
             "uuid": self.uuid,
             "fqid": self.fqid,
-            "payload": self.payload,
+            "payload": _payload_for_dict(self.payload),
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "table_name": self.table_name,
@@ -159,6 +190,7 @@ class Vertex:
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List['DataRecord']:
         """Fetch append-only data records for this vertex."""
         if not self._client:
@@ -172,6 +204,7 @@ class Vertex:
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_latest_data(
@@ -180,6 +213,7 @@ class Vertex:
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional['DataRecord']:
         """Fetch the latest append-only data record (version) for this vertex."""
         if not self._client:
@@ -192,6 +226,7 @@ class Vertex:
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_data_by_id(
@@ -201,6 +236,7 @@ class Vertex:
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional['DataRecord']:
         """Fetch a specific append-only data record / version by sequential data_id."""
         if not self._client:
@@ -213,6 +249,7 @@ class Vertex:
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
 
@@ -224,7 +261,7 @@ class Edge:
     to_id: str
     relation_type: str
     space: Optional[str] = "default"
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: Union[Dict[str, Any], bytes] = field(default_factory=dict)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     table_name: Optional[str] = None
@@ -249,7 +286,7 @@ class Edge:
             "from_id": self.from_id,
             "to_id": self.to_id,
             "relation_type": self.relation_type,
-            "payload": self.payload,
+            "payload": _payload_for_dict(self.payload),
             "embedding": self.embedding,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
@@ -299,6 +336,7 @@ class Edge:
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List['DataRecord']:
         """Fetch append-only data records for this edge."""
         if not self._client:
@@ -312,6 +350,7 @@ class Edge:
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_latest_data(
@@ -320,6 +359,7 @@ class Edge:
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional['DataRecord']:
         """Fetch the latest append-only data record for this edge."""
         if not self._client:
@@ -332,6 +372,7 @@ class Edge:
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_data_by_id(
@@ -341,6 +382,7 @@ class Edge:
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional['DataRecord']:
         """Fetch a specific append-only data record by sequential data_id for this edge."""
         if not self._client:
@@ -353,6 +395,7 @@ class Edge:
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
 
@@ -362,7 +405,7 @@ class DataRecord:
     realm: str
     id: str
     space: Optional[str] = "default"
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: Union[Dict[str, Any], bytes] = field(default_factory=dict)
     timestamp: Optional[datetime] = None
     embedding: Optional[List[float]] = None
 
@@ -373,7 +416,7 @@ class DataRecord:
             "realm": self.realm,
             "id": self.id,
             "space": self.space,
-            "payload": self.payload,
+            "payload": _payload_for_dict(self.payload),
             "timestamp": self.timestamp.isoformat() if self.timestamp else None,
             "embedding": self.embedding
         }

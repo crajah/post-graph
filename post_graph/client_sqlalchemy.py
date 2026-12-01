@@ -23,7 +23,11 @@ from post_graph._query import (
     should_sync_sequence,
     validate_order_column,
 )
-from post_graph._shared import PG_COLUMN_EXISTS_SA_SQL, SharedLogic
+from post_graph._shared import (
+    PG_COLUMN_EXISTS_SA_SQL,
+    RESERVED_SPACE_ALL,
+    SharedLogic,
+)
 from post_graph.errors import (
     CommitFailedError,
     ConcurrentModificationError,
@@ -34,11 +38,16 @@ from post_graph.errors import (
     TableNotFoundError,
     VertexNotFoundError,
 )
-from post_graph.models import ABSENT, JSON_NULL, DataRecord, Edge, Vertex
+from post_graph.models import (
+    ABSENT,
+    JSON_NULL,
+    DataRecord,
+    Edge,
+    TableWatermark,
+    Vertex,
+)
 
 logger = logging.getLogger("post_graph")
-
-RESERVED_SPACE_ALL = "__all__"
 
 
 class SQLAlchemyPostGraph(SharedLogic):
@@ -51,6 +60,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         self.schema_per_realm = schema_per_realm
         self._schema_cache = {}
         self._promoted_cache = {}
+        self._pg_supports_json_table: Optional[bool] = None
         # Set on the client transaction() yields: the actor every call in the
         # block is attributed to unless it names its own, and the marker that
         # makes a nested transaction() refuse.
@@ -806,6 +816,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         scoped._schema_cache = self._schema_cache
         scoped._promoted_cache = self._promoted_cache
         scoped._column_cache = self._col_cache_dict()
+        scoped._pg_supports_json_table = self._pg_supports_json_table
         tx = await conn.begin()
         try:
             if ms is not None:
@@ -837,6 +848,61 @@ class SQLAlchemyPostGraph(SharedLogic):
             if own_connection:
                 await conn.close()
 
+    @asynccontextmanager
+    async def reading(self, *, idle_in_transaction_timeout_ms: Optional[int] = None):
+        """Read-only session spanning several reads over a single connection & transaction.
+
+        SQLAlchemy counterpart of :meth:`AsyncPostGraph.reading`. Reuses a
+        single connection and opens a PostgreSQL ``READ ONLY`` transaction when
+        not already inside an outer transaction. The yielded client is poisoned
+        on exit.
+        """
+        self._assert_usable()
+        ms = idle_in_transaction_timeout_ms
+        if ms is not None and (isinstance(ms, bool) or not isinstance(ms, int) or ms <= 0):
+            raise ValueError(f"idle_in_transaction_timeout_ms must be a positive int, got {ms!r}.")
+
+        target = self.engine_or_connection
+        own_connection = not isinstance(target, AsyncConnection)
+        conn = await target.connect() if own_connection else target
+        scoped = SQLAlchemyPostGraph(conn, schema_per_realm=self.schema_per_realm)
+        scoped._schema_cache = self._schema_cache
+        scoped._promoted_cache = self._promoted_cache
+        scoped._column_cache = self._col_cache_dict()
+        scoped._pg_supports_json_table = self._pg_supports_json_table
+        try:
+            if conn.in_transaction():
+                if ms is not None:
+                    await conn.execute(
+                        text(f"SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'")
+                    )
+                yield scoped
+            else:
+                tx = await conn.begin()
+                try:
+                    await conn.execute(text("SET TRANSACTION READ ONLY"))
+                    if ms is not None:
+                        await conn.execute(
+                            text(f"SET LOCAL idle_in_transaction_session_timeout = '{ms}ms'")
+                        )
+                    yield scoped
+                except BaseException:
+                    try:
+                        await tx.rollback()
+                    except Exception as rollback_error:  # noqa: BLE001
+                        logger.warning(
+                            "Rollback failed after an error in reading(); "
+                            "original exception is being re-raised: %s",
+                            rollback_error,
+                        )
+                    raise
+                else:
+                    await tx.commit()
+        finally:
+            scoped._poisoned = True
+            if own_connection:
+                await conn.close()
+
     async def create_vertex_table(
         self,
         table_name: str,
@@ -846,8 +912,10 @@ class SQLAlchemyPostGraph(SharedLogic):
         temporal_keys: Optional[Sequence[str]] = None,
         promoted_keys: Optional[Sequence[str]] = None,
         audited: bool = True,
+        history: bool = True,
+        gin_opclass: Optional[str] = "jsonb_ops",
     ):
-        """Create a new vertex table and its associated shadow audit table, indexes, and triggers.
+        """Create a new vertex table and its associated shadow tables, indexes, and triggers.
 
         ``audited=False`` skips the shadow audit table and its trigger, for
         tables whose every write does not need recording -- caches, scratch
@@ -855,8 +923,18 @@ class SQLAlchemyPostGraph(SharedLogic):
         it shadows. Re-running with ``audited=False`` on a table that was
         audited drops the trigger, so auditing genuinely stops; rows already
         recorded are left alone and removed only by :meth:`drop_audit_table`.
+
+        ``history=False`` skips creating the append-only ``{table_name}_data``
+        shadow table and its indexes.
+
+        ``temporal_keys=()`` omits the default ``t_created`` / ``t_expired``
+        generated columns and their indexes on non-temporal tables.
+
+        ``gin_opclass`` controls the default GIN index on ``payload``:
+        ``"jsonb_ops"`` (default), ``"jsonb_path_ops"``, or ``None``.
         """
         self._validate_identifier(table_name)
+        gin_opclass = self._validate_gin_opclass(gin_opclass)
         if self.schema_per_realm:
             if not realm:
                 raise PostGraphError(
@@ -866,7 +944,7 @@ class SQLAlchemyPostGraph(SharedLogic):
 
         table_ref = self._get_table_ref(table_name, realm)
         audit_table_ref = self._get_table_ref(f"{table_name}_audit", realm)
-        data_table_ref = self._get_table_ref(f"{table_name}_data", realm)
+        data_table_ref = self._get_table_ref(f"{table_name}_data", realm) if history else None
 
         # Resolve schema prefix for triggers/functions
         if self.schema_per_realm:
@@ -1005,46 +1083,47 @@ class SQLAlchemyPostGraph(SharedLogic):
                 """
                 await self._execute_ddl(conn, (audit_query))
 
-            # 3. Create append-only data table
-            data_query = f"""
-            CREATE TABLE IF NOT EXISTS {data_table_ref} (
-                data_id BIGSERIAL PRIMARY KEY,
-                realm TEXT NOT NULL,
-                id BIGINT NOT NULL,
-                space VARCHAR(255) DEFAULT 'default' NOT NULL,
-                payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
-            );
-            """
-            await self._execute_ddl(conn, (data_query))
-            await self._execute_ddl(
-                conn,
-                (
-                    f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
-                ),
-            )
-            await self._execute_ddl(
-                conn,
-                (
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
-                ),
-            )
-            await self._execute_ddl(
-                conn,
-                (
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
-                ),
-            )
-            await self._execute_ddl(
-                conn,
-                (
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
-                ),
-            )
+            # 3. Create append-only data table (unless history=False)
+            if history and data_table_ref is not None:
+                data_query = f"""
+                CREATE TABLE IF NOT EXISTS {data_table_ref} (
+                    data_id BIGSERIAL PRIMARY KEY,
+                    realm TEXT NOT NULL,
+                    id BIGINT NOT NULL,
+                    space VARCHAR(255) DEFAULT 'default' NOT NULL,
+                    payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
+                );
+                """
+                await self._execute_ddl(conn, (data_query))
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
+                    ),
+                )
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
+                    ),
+                )
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
+                    ),
+                )
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
+                    ),
+                )
 
-            # 4. Add vector columns. Must run after the data table exists, since the
-            # embedding column is added to both the main and the data table.
+            # 4. Add vector columns. Must run after the data table exists (if
+            # history=True), since the embedding column is added to both tables.
             if vector_dim and vector_dim > 0:
                 try:
                     await self._execute_ddl(conn, ("CREATE EXTENSION IF NOT EXISTS vector;"))
@@ -1060,18 +1139,19 @@ class SQLAlchemyPostGraph(SharedLogic):
                             f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_embedding" ON {table_ref} USING hnsw (embedding vector_cosine_ops);'
                         ),
                     )
-                    await self._execute_ddl(
-                        conn,
-                        (
-                            f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS embedding vector({vector_dim});"
-                        ),
-                    )
-                    await self._execute_ddl(
-                        conn,
-                        (
-                            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_embedding" ON {data_table_ref} USING hnsw (embedding vector_cosine_ops);'
-                        ),
-                    )
+                    if data_table_ref is not None:
+                        await self._execute_ddl(
+                            conn,
+                            (
+                                f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS embedding vector({vector_dim});"
+                            ),
+                        )
+                        await self._execute_ddl(
+                            conn,
+                            (
+                                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_embedding" ON {data_table_ref} USING hnsw (embedding vector_cosine_ops);'
+                            ),
+                        )
                 except Exception as e:
                     raise PostGraphError(
                         f"Failed to initialize pgvector extension or embedding column for table '{table_name}': {e}"
@@ -1094,22 +1174,35 @@ class SQLAlchemyPostGraph(SharedLogic):
                                 f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_{col_name}" ON {table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
                             ),
                         )
-                        await self._execute_ddl(
-                            conn,
-                            (
-                                f'ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS "{col_name}" vector({dim});'
-                            ),
-                        )
-                        await self._execute_ddl(
-                            conn,
-                            (
-                                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_{col_name}" ON {data_table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
-                            ),
-                        )
+                        if data_table_ref is not None:
+                            await self._execute_ddl(
+                                conn,
+                                (
+                                    f'ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS "{col_name}" vector({dim});'
+                                ),
+                            )
+                            await self._execute_ddl(
+                                conn,
+                                (
+                                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_{col_name}" ON {data_table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
+                                ),
+                            )
                 except Exception as e:
                     raise PostGraphError(
                         f"Failed to add vector columns to table '{table_name}': {e}"
                     )
+
+            # 4b. Create GIN index on payload (unless gin_opclass=None)
+            if gin_opclass == "jsonb_ops":
+                await self._execute_ddl(
+                    conn,
+                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload);',
+                )
+            elif gin_opclass == "jsonb_path_ops":
+                await self._execute_ddl(
+                    conn,
+                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload jsonb_path_ops);',
+                )
 
             await self._execute_ddl(
                 conn, (f'DROP TRIGGER IF EXISTS "update_{table_name}_modtime" ON {table_ref};')
@@ -1147,7 +1240,9 @@ class SQLAlchemyPostGraph(SharedLogic):
                 )
 
         await self._provision(_op)
-        self._record_vector_columns_created(realm, table_name, vector_dim, vector_columns)
+        self._record_vector_columns_created(
+            realm, table_name, vector_dim, vector_columns, history=history
+        )
 
     async def create_edge_table(
         self,
@@ -1163,8 +1258,10 @@ class SQLAlchemyPostGraph(SharedLogic):
         temporal_keys: Optional[Sequence[str]] = None,
         promoted_keys: Optional[Sequence[str]] = None,
         audited: bool = True,
+        history: bool = True,
+        gin_opclass: Optional[str] = "jsonb_ops",
     ):
-        """Create a new edge table linking two vertex tables, plus shadow audit table and constraints.
+        """Create a new edge table linking two vertex tables, plus shadow tables and constraints.
 
         ``audited=False`` skips the shadow audit table and its trigger, for
         tables whose every write does not need recording -- caches, scratch
@@ -1172,10 +1269,20 @@ class SQLAlchemyPostGraph(SharedLogic):
         it shadows. Re-running with ``audited=False`` on a table that was
         audited drops the trigger, so auditing genuinely stops; rows already
         recorded are left alone and removed only by :meth:`drop_audit_table`.
+
+        ``history=False`` skips creating the append-only ``{table_name}_data``
+        shadow table and its indexes.
+
+        ``temporal_keys=()`` omits the default ``t_created`` / ``t_expired``
+        generated columns and their indexes on non-temporal edge tables.
+
+        ``gin_opclass`` controls the default GIN index on ``payload``:
+        ``"jsonb_ops"`` (default), ``"jsonb_path_ops"``, or ``None``.
         """
         # Validate vertex table identifiers
         self._validate_identifier(from_vertex_table)
         self._validate_identifier(to_vertex_table)
+        gin_opclass = self._validate_gin_opclass(gin_opclass)
 
         # Determine effective edge table name: default is "{from}TO{to}" if not provided
         if not table_name:
@@ -1192,7 +1299,7 @@ class SQLAlchemyPostGraph(SharedLogic):
 
         table_ref = self._get_table_ref(table_name, realm)
         audit_table_ref = self._get_table_ref(f"{table_name}_audit", realm)
-        data_table_ref = self._get_table_ref(f"{table_name}_data", realm)
+        data_table_ref = self._get_table_ref(f"{table_name}_data", realm) if history else None
         from_vertex_ref = self._get_table_ref(from_vertex_table, realm)
         to_vertex_ref = self._get_table_ref(to_vertex_table, realm)
 
@@ -1286,59 +1393,74 @@ class SQLAlchemyPostGraph(SharedLogic):
                 """
                 await self._execute_ddl(conn, (audit_query))
 
-            # 3. Create append-only data table
-            data_query = f"""
-            CREATE TABLE IF NOT EXISTS {data_table_ref} (
-                data_id BIGSERIAL PRIMARY KEY,
-                realm TEXT NOT NULL,
-                id BIGINT NOT NULL,
-                space VARCHAR(255) DEFAULT 'default' NOT NULL,
-                payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
-            );
-            """
-            await self._execute_ddl(conn, (data_query))
-            await self._execute_ddl(
-                conn,
-                (
-                    f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
-                ),
-            )
-            await self._execute_ddl(
-                conn,
-                (
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
-                ),
-            )
-            await self._execute_ddl(
-                conn,
-                (
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
-                ),
-            )
-            await self._execute_ddl(
-                conn,
-                (
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
-                ),
-            )
+            # 3. Create append-only data table (unless history=False)
+            if history and data_table_ref is not None:
+                data_query = f"""
+                CREATE TABLE IF NOT EXISTS {data_table_ref} (
+                    data_id BIGSERIAL PRIMARY KEY,
+                    realm TEXT NOT NULL,
+                    id BIGINT NOT NULL,
+                    space VARCHAR(255) DEFAULT 'default' NOT NULL,
+                    payload JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (realm, id) REFERENCES {table_ref}(realm, id) ON DELETE CASCADE
+                );
+                """
+                await self._execute_ddl(conn, (data_query))
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS space VARCHAR(255) DEFAULT 'default';"
+                    ),
+                )
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_space" ON {data_table_ref} (realm, space);'
+                    ),
+                )
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_id" ON {data_table_ref} (realm, id);'
+                    ),
+                )
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_payload" ON {data_table_ref} USING gin (payload);'
+                    ),
+                )
 
-            # 3. Create indexes
+            # 3a. Create indexes (both outgoing from_id and incoming to_id, plus optional payload GIN)
+            await self._execute_ddl(
+                conn,
+                (
+                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_from" ON {table_ref} (realm, from_id);'
+                ),
+            )
             await self._execute_ddl(
                 conn,
                 (
                     f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_to" ON {table_ref} (realm, to_id);'
                 ),
             )
-            await self._execute_ddl(
-                conn,
-                (
-                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload);'
-                ),
-            )
+            if gin_opclass == "jsonb_ops":
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload);'
+                    ),
+                )
+            elif gin_opclass == "jsonb_path_ops":
+                await self._execute_ddl(
+                    conn,
+                    (
+                        f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_payload" ON {table_ref} USING gin (payload jsonb_path_ops);'
+                    ),
+                )
 
-            # 3a. Add vector columns
+            # 3b. Add vector columns
             if vector_dim and vector_dim > 0:
                 try:
                     await self._execute_ddl(conn, ("CREATE EXTENSION IF NOT EXISTS vector;"))
@@ -1354,18 +1476,19 @@ class SQLAlchemyPostGraph(SharedLogic):
                             f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_embedding" ON {table_ref} USING hnsw (embedding vector_cosine_ops);'
                         ),
                     )
-                    await self._execute_ddl(
-                        conn,
-                        (
-                            f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS embedding vector({vector_dim});"
-                        ),
-                    )
-                    await self._execute_ddl(
-                        conn,
-                        (
-                            f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_embedding" ON {data_table_ref} USING hnsw (embedding vector_cosine_ops);'
-                        ),
-                    )
+                    if data_table_ref is not None:
+                        await self._execute_ddl(
+                            conn,
+                            (
+                                f"ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS embedding vector({vector_dim});"
+                            ),
+                        )
+                        await self._execute_ddl(
+                            conn,
+                            (
+                                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_embedding" ON {data_table_ref} USING hnsw (embedding vector_cosine_ops);'
+                            ),
+                        )
                 except Exception as e:
                     raise PostGraphError(
                         f"Failed to initialize pgvector extension or embedding column for edge table '{table_name}': {e}"
@@ -1388,18 +1511,19 @@ class SQLAlchemyPostGraph(SharedLogic):
                                 f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_{col_name}" ON {table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
                             ),
                         )
-                        await self._execute_ddl(
-                            conn,
-                            (
-                                f'ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS "{col_name}" vector({dim});'
-                            ),
-                        )
-                        await self._execute_ddl(
-                            conn,
-                            (
-                                f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_{col_name}" ON {data_table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
-                            ),
-                        )
+                        if data_table_ref is not None:
+                            await self._execute_ddl(
+                                conn,
+                                (
+                                    f'ALTER TABLE {data_table_ref} ADD COLUMN IF NOT EXISTS "{col_name}" vector({dim});'
+                                ),
+                            )
+                            await self._execute_ddl(
+                                conn,
+                                (
+                                    f'CREATE INDEX IF NOT EXISTS "idx_{table_name}_data_{col_name}" ON {data_table_ref} USING hnsw ("{col_name}" vector_cosine_ops);'
+                                ),
+                            )
                 except Exception as e:
                     raise PostGraphError(
                         f"Failed to add vector columns to edge table '{table_name}': {e}"
@@ -1490,7 +1614,9 @@ class SQLAlchemyPostGraph(SharedLogic):
                 )
 
         await self._provision(_op)
-        self._record_vector_columns_created(realm, table_name, vector_dim, vector_columns)
+        self._record_vector_columns_created(
+            realm, table_name, vector_dim, vector_columns, history=history
+        )
 
         # Clear cached schema as a new edge is declared
         cache_key = (realm, table_name) if self.schema_per_realm else table_name
@@ -2053,6 +2179,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """Fetch a vertex by realm and id or uuid.
 
@@ -2072,6 +2199,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise VertexNotFoundError(
@@ -2089,6 +2217,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise VertexNotFoundError(
@@ -2105,7 +2234,14 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "id": v_id_int}
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
@@ -2129,9 +2265,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     id=str(row["id"]),
                     space=row.get("space") or "default",
                     fqid=row["fqid"],
-                    payload=row["payload"]
-                    if isinstance(row["payload"], dict)
-                    else json.loads(row["payload"]),
+                    payload=self._decode_payload(row["payload"], raw_payload),
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
                     table_name=table_name,
@@ -2162,15 +2296,20 @@ class SQLAlchemyPostGraph(SharedLogic):
         space: Optional[str] = None,
         limit: Optional[int] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
-        """Fetch all vertices in a realm, optionally filtered by space."""
+        """Fetch all vertices in a realm, optionally filtered by ``space`` or ``spaces``."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
@@ -2180,12 +2319,16 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm}
-            space_clause = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                space_clause = " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            space_clause = self._space_clause_sa("t", space_mode, space_val, params)
 
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
 
             limit_clause = ""
@@ -2218,9 +2361,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -2239,6 +2380,159 @@ class SQLAlchemyPostGraph(SharedLogic):
             async with self.engine_or_connection.connect() as conn:
                 return await _op(conn)
 
+    async def get_vertices_by_ids(
+        self,
+        table_name: str,
+        realm: str,
+        vertex_ids: Sequence[Union[int, str]],
+        *,
+        space: Optional[str] = None,
+        spaces: Optional[Sequence[str]] = None,
+        payload_fields: Optional[Sequence[str]] = None,
+        exclude_payload_fields: Optional[Sequence[str]] = None,
+        include_embedding: bool = True,
+        raw_payload: bool = False,
+    ) -> List[Vertex]:
+        """Fetch multiple vertices by integer ID or FQID in a single ``id = ANY(...)`` query."""
+        self._validate_identifier(table_name)
+        inc_fields, exc_fields = self._validate_payload_projection(
+            payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
+        )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        ids_int = list(dict.fromkeys(self._normalise_ids(vertex_ids)))
+        if not ids_int or space_mode == "empty":
+            return []
+        table_ref = self._get_table_ref(table_name, realm)
+
+        async def _op(conn):
+            has_emb = (
+                await self._table_has_embedding(conn, table_name, realm)
+                if include_embedding
+                else False
+            )
+            params: Dict[str, Any] = {"realm": realm, "ids": ids_int}
+            space_clause = self._space_clause_sa("t", space_mode, space_val, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
+            emb_expr = self._embedding_select_clause("t", has_emb)
+            query = f"""
+            SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
+                   t.uuid::text AS uuid_text{emb_expr}
+            FROM {table_ref} t
+            WHERE t.realm = :realm AND t.id = ANY(CAST(:ids AS bigint[])){space_clause}
+            ORDER BY t.id ASC
+            """
+            try:
+                result = await conn.execute(text(query), params)
+                rows = result.mappings().all()
+                vertices = []
+                for row in rows:
+                    emb = None
+                    if "embedding_text" in row and row["embedding_text"]:
+                        emb = [
+                            float(x)
+                            for x in row["embedding_text"].strip("[]").split(",")
+                            if x.strip()
+                        ]
+                    vertices.append(
+                        Vertex(
+                            realm=row["realm"],
+                            id=str(row["id"]),
+                            space=row.get("space") or "default",
+                            fqid=row["fqid"],
+                            payload=self._decode_payload(row["payload"], raw_payload),
+                            created_at=row["created_at"],
+                            updated_at=row["updated_at"],
+                            table_name=table_name,
+                            embedding=emb,
+                            uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            _client=self,
+                        )
+                    )
+                return vertices
+            except ProgrammingError:
+                raise TableNotFoundError(f"Vertex table '{table_name}' does not exist.")
+
+        if self._bound:
+            return await _op(self.engine_or_connection)
+        else:
+            async with self.engine_or_connection.connect() as conn:
+                return await _op(conn)
+
+    async def table_watermarks(
+        self,
+        tables: Sequence[str],
+        realm: str,
+        *,
+        space: Optional[str] = None,
+        spaces: Optional[Sequence[str]] = None,
+    ) -> Dict[str, TableWatermark]:
+        """Compute lightweight ``(row_count, max_id, max_updated_at)`` watermarks across tables in one query."""
+        if isinstance(tables, (str, bytes)):
+            raise PostGraphError(
+                "tables must be a sequence of table names, not a bare string."
+            )
+        table_list = list(dict.fromkeys(tables))
+        for tbl in table_list:
+            self._validate_identifier(tbl)
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if not table_list:
+            return {}
+        if space_mode == "empty":
+            return {
+                tbl: TableWatermark(row_count=0, max_id=None, max_updated_at=None)
+                for tbl in table_list
+            }
+
+        async def _op(conn):
+            params: Dict[str, Any] = {"realm": realm}
+            space_clause = self._space_clause_sa("t", space_mode, space_val, params)
+            branches = []
+            for tbl in table_list:
+                tref = self._get_table_ref(tbl, realm)
+                branches.append(
+                    f"SELECT '{tbl}'::text AS _tbl, "
+                    f"COUNT(*)::bigint AS row_count, "
+                    f"MAX(t.id)::bigint AS max_id, "
+                    f"MAX(t.updated_at) AS max_updated_at "
+                    f"FROM {tref} t "
+                    f"WHERE t.realm = :realm{space_clause}"
+                )
+            query = " UNION ALL ".join(branches)
+            try:
+                result = await conn.execute(text(query), params)
+                rows = result.mappings().all()
+            except ProgrammingError as e:
+                raise TableNotFoundError(
+                    f"One or more tables in {table_list!r} do not exist: {e}"
+                )
+            by_name = {
+                row["_tbl"]: TableWatermark(
+                    row_count=int(row["row_count"]),
+                    max_id=int(row["max_id"]) if row["max_id"] is not None else None,
+                    max_updated_at=row["max_updated_at"],
+                )
+                for row in rows
+            }
+            return {
+                tbl: by_name.get(
+                    tbl, TableWatermark(row_count=0, max_id=None, max_updated_at=None)
+                )
+                for tbl in table_list
+            }
+
+        if self._bound:
+            return await _op(self.engine_or_connection)
+        else:
+            async with self.engine_or_connection.connect() as conn:
+                return await _op(conn)
+
     async def get_vertices_multi_realm(
         self,
         table_name: str,
@@ -2246,21 +2540,34 @@ class SQLAlchemyPostGraph(SharedLogic):
         space: Optional[str] = None,
         limit: Optional[int] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
         """Fetch vertices across multiple realms."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if not realms or space_mode == "empty":
+            return []
 
         async def _op(conn):
+            supports_jt = self._conn_supports_json_table(conn)
             if self.schema_per_realm:
                 parts = []
                 params: Dict[str, Any] = {}
-                payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+                payload_expr = self._payload_select_expr_sa(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 for i, r in enumerate(realms):
                     tref = self._get_table_ref(table_name, r)
                     has_emb = (
@@ -2270,11 +2577,9 @@ class SQLAlchemyPostGraph(SharedLogic):
                     )
                     rp = f"r{i}"
                     params[rp] = r
-                    space_clause = ""
-                    if space and space != RESERVED_SPACE_ALL:
-                        sp = f"sp{i}"
-                        params[sp] = space
-                        space_clause = f" AND (t.space = :{sp} OR (:{sp} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+                    space_clause = self._space_clause_sa(
+                        "t", space_mode, space_val, params, param_name=f"sp{i}"
+                    )
                     emb_expr = self._embedding_select_clause("t", has_emb, union_branch=True)
                     parts.append(
                         f"SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr} FROM {tref} t WHERE t.realm = :{rp}{space_clause}"
@@ -2291,11 +2596,15 @@ class SQLAlchemyPostGraph(SharedLogic):
                     else False
                 )
                 params = {"realms": realms}
-                space_clause = ""
-                if space and space != RESERVED_SPACE_ALL:
-                    params["space"] = space
-                    space_clause = " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-                payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+                space_clause = self._space_clause_sa("t", space_mode, space_val, params)
+                payload_expr = self._payload_select_expr_sa(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause("t", has_emb)
                 limit_clause = ""
                 if limit:
@@ -2326,9 +2635,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -2385,9 +2692,11 @@ class SQLAlchemyPostGraph(SharedLogic):
         realm: str,
         space: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """The most recently inserted row of a vertex table, or None if empty.
 
@@ -2401,12 +2710,14 @@ class SQLAlchemyPostGraph(SharedLogic):
             table_name,
             realm=realm,
             space=space,
+            spaces=spaces,
             order_by_column="id",
             descending=True,
             limit=1,
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
         return rows[0] if rows else None
 
@@ -2422,38 +2733,26 @@ class SQLAlchemyPostGraph(SharedLogic):
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
+        after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
+        before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
         """Find vertices whose payload matches the given key-value filters.
 
-        Matching is by JSONB containment (``payload @> filters``), which makes
-        it type-sensitive: ``True`` matches JSON ``true``, and the number
-        ``42`` matches ``42`` but not the string ``"42"``. Keys never enter
-        the SQL text, so any JSON key is legal, and the comparison uses the
-        payload GIN index.
-
-        Containment, not equality, for nested values: a filter of
-        ``{"tags": ["a"]}`` matches a payload whose ``tags`` is
-        ``["a", "b"]``. Scalar filters are unaffected.
-
-        ``None`` is rejected as a filter value because it is ambiguous. Use
-        :data:`post_graph.JSON_NULL` to match a key holding an explicit JSON
-        null, and :data:`post_graph.ABSENT` to match a key that is not present
-        --- those are different states, and each has its own name.
-
-        *where*, *order_by* and *descending* behave exactly as on
-        :class:`AsyncPostGraph`: range predicates as ``(key, op, value)``
-        triples ANDed with *filters*, numeric casts for int/float values,
-        text comparison for str, ``is_null`` covering absent keys and JSON
-        null alike, and ordering that follows the cast of any numeric
-        predicate on the same key.
+        Behaves identically to :meth:`AsyncPostGraph.find_vertices`, including
+        *eq_filters*, *after_cursor*, *before_cursor*, *spaces*,
+        *payload_fields*, *exclude_payload_fields*, and *raw_payload*.
         """
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
         table_ref = self._get_table_ref(table_name, realm)
         if order_by is not None:
             self._validate_payload_key(order_by)
@@ -2463,16 +2762,12 @@ class SQLAlchemyPostGraph(SharedLogic):
                     "Pass order_by (a payload key) or order_by_column (a real column), not both."
                 )
             validate_order_column(order_by_column, VERTEX_ORDER_COLUMNS)
+        if space_mode == "empty":
+            return []
 
         async def _op(conn):
             params: Dict[str, Any] = {"realm": realm}
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                clauses += " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-            # Containment, for the same reasons as the asyncpg client: the
-            # previous per-key text comparison could never match a boolean, and
-            # this form keeps keys out of the SQL and uses the GIN index.
+            clauses = self._space_clause_sa("t", space_mode, space_val, params)
             containment, absent_keys = self._prepare_filters(filters)
             if containment is not None:
                 params["fjson"] = containment
@@ -2481,26 +2776,34 @@ class SQLAlchemyPostGraph(SharedLogic):
                 pname = f"fabs{i}"
                 params[pname] = key
                 clauses += f" AND NOT jsonb_exists(t.payload, :{pname})"
+            clauses += self._compile_eq_filters_sa(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
-            if order_by_column is not None:
-                # A real column, no payload accessor and no tie-break. For `id`
-                # this is a backwards walk of PRIMARY KEY (realm, id).
-                direction = "DESC" if descending else "ASC"
-                order_clause = f"ORDER BY t.{order_by_column} {direction}"
-            elif order_by is not None:
-                acc = f"t.payload->>'{order_by}'"
-                if order_by in numeric_keys:
-                    acc = f"({acc})::numeric"
-                order_clause = f"ORDER BY {acc} {'DESC' if descending else 'ASC'}, t.id ASC"
-            else:
-                order_clause = "ORDER BY t.id ASC"
+            cursor_sql, order_clause = self._compile_order_and_cursors_sa(
+                order_by=order_by,
+                order_by_column=order_by_column,
+                descending=descending,
+                numeric_keys=numeric_keys,
+                after_cursor=after_cursor,
+                before_cursor=before_cursor,
+                params=params,
+            )
+            clauses += cursor_sql
             has_emb = (
                 await self._table_has_embedding(conn, table_name, realm)
                 if include_embedding
                 else False
             )
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             limit_clause = ""
             if limit:
@@ -2531,9 +2834,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -2562,6 +2863,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """Fetch a vertex record by its UUID.
 
@@ -2581,7 +2883,14 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "uuid": uuid_str}
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
@@ -2605,9 +2914,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     id=str(row["id"]),
                     space=row.get("space") or "default",
                     fqid=row["fqid"],
-                    payload=row["payload"]
-                    if isinstance(row["payload"], dict)
-                    else json.loads(row["payload"]),
+                    payload=self._decode_payload(row["payload"], raw_payload),
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
                     table_name=table_name,
@@ -2644,9 +2951,11 @@ class SQLAlchemyPostGraph(SharedLogic):
         column_name: str = "embedding",
         where: Optional[List[tuple]] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Tuple[Vertex, float]]:
         """Perform vector similarity search on vertex embeddings using pgvector.
 
@@ -2658,6 +2967,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
         col = f'"{column_name}"'
         table_ref = self._get_table_ref(table_name, realm)
         data_table_ref = self._get_table_ref(f"{table_name}_data", realm)
@@ -2677,24 +2987,28 @@ class SQLAlchemyPostGraph(SharedLogic):
                 "vector_search(where=...) is supported for the 'main' scope "
                 "only; filtering the data/both scopes is not implemented."
             )
-
-        effective_space = space if space and space != RESERVED_SPACE_ALL else None
-        space_filter_d = " AND d.space = :space" if effective_space else ""
-        space_filter_t = " AND t.space = :space" if effective_space else ""
-        space_filter_combined = " AND space = :space" if effective_space else ""
+        if space_mode == "empty":
+            return []
 
         async def _op(conn):
             fetch_params: Dict[str, Any] = {"realm": realm, "vec": vec_str, "top_k": top_k}
-            if effective_space:
-                fetch_params["space"] = effective_space
+            supports_jt = self._conn_supports_json_table(conn)
 
             if scope == "data":
+                space_filter_d = self._space_clause_sa("d", space_mode, space_val, fetch_params)
                 has_emb = (
                     await self._table_has_column(conn, table_name, realm, column_name)
                     if include_embedding
                     else False
                 )
-                payload_expr = self._payload_select_expr_sa("v", inc_fields, exc_fields, fetch_params)
+                payload_expr = self._payload_select_expr_sa(
+                    "v",
+                    inc_fields,
+                    exc_fields,
+                    fetch_params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause("v", has_emb, column_name=column_name)
                 query = f"""
                 WITH best AS (
@@ -2712,7 +3026,17 @@ class SQLAlchemyPostGraph(SharedLogic):
                 LIMIT :top_k
                 """
             elif scope == "both":
-                payload_expr = self._payload_select_expr_sa("v", inc_fields, exc_fields, fetch_params)
+                space_filter_combined = self._space_clause_sa(
+                    "", space_mode, space_val, fetch_params
+                )
+                payload_expr = self._payload_select_expr_sa(
+                    "v",
+                    inc_fields,
+                    exc_fields,
+                    fetch_params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause(
                     "v", include_embedding, column_name=column_name
                 )
@@ -2742,8 +3066,16 @@ class SQLAlchemyPostGraph(SharedLogic):
                 LIMIT :top_k
                 """
             else:
+                space_filter_t = self._space_clause_sa("t", space_mode, space_val, fetch_params)
                 where_sql, _nk = self._compile_where(where, fetch_params)
-                payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, fetch_params)
+                payload_expr = self._payload_select_expr_sa(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    fetch_params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause(
                     "t", include_embedding, column_name=column_name
                 )
@@ -2783,9 +3115,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     id=str(r["id"]),
                     space=r.get("space") or "default",
                     fqid=r["fqid"],
-                    payload=r["payload"]
-                    if isinstance(r["payload"], dict)
-                    else json.loads(r["payload"]),
+                    payload=self._decode_payload(r["payload"], raw_payload),
                     created_at=r["created_at"],
                     updated_at=r["updated_at"],
                     table_name=table_name,
@@ -2814,9 +3144,11 @@ class SQLAlchemyPostGraph(SharedLogic):
         relation_type: Optional[str] = None,
         column_name: str = "embedding",
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Tuple[Edge, float]]:
         """Perform vector similarity search over edge embeddings using pgvector.
 
@@ -2830,6 +3162,9 @@ class SQLAlchemyPostGraph(SharedLogic):
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         col = f'"{column_name}"'
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in query_vector)}]"
@@ -2840,33 +3175,32 @@ class SQLAlchemyPostGraph(SharedLogic):
         elif distance_metric == "inner_product":
             op = "<#>"
 
-        effective_space = space if space and space != RESERVED_SPACE_ALL else None
-        filters = ""
-        if effective_space:
-            filters += " AND t.space = :space"
-        if relation_type:
-            filters += " AND t.relation_type = :rel_type"
-
-        fetch_params: Dict[str, Any] = {"realm": realm, "vec": vec_str, "top_k": top_k}
-        if effective_space:
-            fetch_params["space"] = effective_space
-        if relation_type:
-            fetch_params["rel_type"] = relation_type
-
-        payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, fetch_params)
-        emb_expr = self._embedding_select_clause("t", include_embedding, column_name=column_name)
-
-        query = f"""
-        SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
-               {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr},
-               (t.{col} {op} CAST(:vec AS vector)) AS distance
-        FROM {table_ref} t
-        WHERE t.realm = :realm AND t.{col} IS NOT NULL{filters}
-        ORDER BY t.{col} {op} CAST(:vec AS vector) ASC
-        LIMIT :top_k
-        """
-
         async def _op(conn):
+            fetch_params: Dict[str, Any] = {"realm": realm, "vec": vec_str, "top_k": top_k}
+            filters = self._space_clause_sa("t", space_mode, space_val, fetch_params)
+            if relation_type:
+                fetch_params["rel_type"] = relation_type
+                filters += " AND t.relation_type = :rel_type"
+
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                fetch_params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
+            emb_expr = self._embedding_select_clause("t", include_embedding, column_name=column_name)
+
+            query = f"""
+            SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
+                   {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr},
+                   (t.{col} {op} CAST(:vec AS vector)) AS distance
+            FROM {table_ref} t
+            WHERE t.realm = :realm AND t.{col} IS NOT NULL{filters}
+            ORDER BY t.{col} {op} CAST(:vec AS vector) ASC
+            LIMIT :top_k
+            """
             try:
                 rows = await self._fetch(conn, query, **fetch_params)
             except ProgrammingError as e:
@@ -2897,9 +3231,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     relation_type=r["relation_type"],
                     space=r.get("space") or "default",
                     fqid=r["fqid"],
-                    payload=r["payload"]
-                    if isinstance(r["payload"], dict)
-                    else json.loads(r["payload"]),
+                    payload=self._decode_payload(r["payload"], raw_payload),
                     embedding=emb,
                     created_at=r["created_at"],
                     updated_at=r["updated_at"],
@@ -2923,18 +3255,21 @@ class SQLAlchemyPostGraph(SharedLogic):
         filters: Optional[Dict[str, Any]] = None,
         space: Optional[str] = None,
         where: Optional[List[tuple]] = None,
+        *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """COUNT(*) under the same predicates as :meth:`find_vertices`;
         transfers the number, not the rows."""
         self._validate_identifier(table_name)
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return 0
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: Dict[str, Any] = {"realm": realm}
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                clauses += " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_sa("t", space_mode, space_val, params)
             containment, absent_keys = self._prepare_filters(filters)
             if containment is not None:
                 params["fjson"] = containment
@@ -2943,6 +3278,9 @@ class SQLAlchemyPostGraph(SharedLogic):
                 pname = f"fabs{i}"
                 params[pname] = key
                 clauses += f" AND NOT jsonb_exists(t.payload, :{pname})"
+            clauses += self._compile_eq_filters_sa(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, _ = self._compile_where(where, params)
             clauses += where_sql
             try:
@@ -2967,17 +3305,20 @@ class SQLAlchemyPostGraph(SharedLogic):
         space: Optional[str] = None,
         relation_type: Optional[str] = None,
         where: Optional[List[tuple]] = None,
+        *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
     ) -> int:
         """COUNT(*) over edges under the same predicates as :meth:`find_edges`."""
         self._validate_identifier(table_name)
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return 0
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: Dict[str, Any] = {"realm": realm}
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                clauses += " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_sa("t", space_mode, space_val, params)
             if relation_type:
                 params["rtype"] = relation_type
                 clauses += " AND t.relation_type = :rtype"
@@ -2989,6 +3330,9 @@ class SQLAlchemyPostGraph(SharedLogic):
                 pname = f"fabs{i}"
                 params[pname] = key
                 clauses += f" AND NOT jsonb_exists(t.payload, :{pname})"
+            clauses += self._compile_eq_filters_sa(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, _ = self._compile_where(where, params)
             clauses += where_sql
             try:
@@ -3025,14 +3369,12 @@ class SQLAlchemyPostGraph(SharedLogic):
                 "entire realm use delete_realm, which is explicit about it."
             )
         self._validate_identifier(table_name)
+        space_mode, space_val = self._resolve_space_filter(space, None)
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: Dict[str, Any] = {"realm": realm}
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                clauses += " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_sa("t", space_mode, space_val, params)
             where_sql, _ = self._compile_where(where, params)
             clauses += where_sql
             try:
@@ -3158,15 +3500,20 @@ class SQLAlchemyPostGraph(SharedLogic):
         limit: int = 20,
         space: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Vertex]:
         """Full-text search on vertex payload fields using tsvector/tsquery."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         if fields:
@@ -3185,11 +3532,15 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "query": query, "lim": limit}
-            space_clause = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                space_clause = " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            space_clause = self._space_clause_sa("t", space_mode, space_val, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             sql = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
@@ -3213,18 +3564,13 @@ class SQLAlchemyPostGraph(SharedLogic):
                             for x in row["embedding_text"].strip("[]").split(",")
                             if x.strip()
                         ]
-                    payload = (
-                        row["payload"]
-                        if isinstance(row["payload"], dict)
-                        else json.loads(row["payload"])
-                    )
                     vertices.append(
                         Vertex(
                             realm=row["realm"],
                             id=str(row["id"]),
                             space=row.get("space") or "default",
                             fqid=row["fqid"],
-                            payload=payload,
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -3257,15 +3603,20 @@ class SQLAlchemyPostGraph(SharedLogic):
         limit: int = 20,
         space: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
         """Full-text search on edge payload fields using tsvector/tsquery."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         if fields:
@@ -3284,11 +3635,15 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "query": query, "lim": limit}
-            space_clause = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                space_clause = " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            space_clause = self._space_clause_sa("t", space_mode, space_val, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             sql = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id,
@@ -3313,11 +3668,6 @@ class SQLAlchemyPostGraph(SharedLogic):
                             for x in row["embedding_text"].strip("[]").split(",")
                             if x.strip()
                         ]
-                    payload = (
-                        row["payload"]
-                        if isinstance(row["payload"], dict)
-                        else json.loads(row["payload"])
-                    )
                     edges.append(
                         Edge(
                             realm=row["realm"],
@@ -3327,7 +3677,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                             to_id=str(row["to_id"]),
                             relation_type=row["relation_type"],
                             space=row.get("space") or "default",
-                            payload=payload,
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -3701,6 +4051,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Edge]:
         """Fetch an edge by realm and id or uuid.
 
@@ -3720,6 +4071,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise EdgeNotFoundError(
@@ -3736,7 +4088,14 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "id": e_str}
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
@@ -3765,6 +4124,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                raw_payload=raw_payload,
             )
             if strict and result is None:
                 raise EdgeNotFoundError(
@@ -3783,9 +4143,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             to_id=str(row["to_id"]),
             relation_type=row["relation_type"],
             space=row.get("space") or "default",
-            payload=row["payload"]
-            if isinstance(row["payload"], dict)
-            else json.loads(row["payload"]),
+            payload=self._decode_payload(row["payload"], raw_payload),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             table_name=table_name,
@@ -3804,6 +4162,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[Edge]:
         """Fetch an edge record by its UUID.
 
@@ -3823,7 +4182,14 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "uuid": uuid_str}
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
@@ -3848,9 +4214,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                     to_id=str(row["to_id"]),
                     relation_type=row["relation_type"],
                     space=row.get("space") or "default",
-                    payload=row["payload"]
-                    if isinstance(row["payload"], dict)
-                    else json.loads(row["payload"]),
+                    payload=self._decode_payload(row["payload"], raw_payload),
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
                     table_name=table_name,
@@ -3882,15 +4246,20 @@ class SQLAlchemyPostGraph(SharedLogic):
         limit: Optional[int] = None,
         relation_type: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
-        """Fetch all edges in a realm, optionally filtered by space and relation_type."""
+        """Fetch all edges in a realm, optionally filtered by space(s) and relation_type."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
@@ -3900,15 +4269,19 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm}
-            filters = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                filters += " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            filters = self._space_clause_sa("t", space_mode, space_val, params)
             if relation_type:
                 params["relation_type"] = relation_type
                 filters += " AND t.relation_type = :relation_type"
 
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
 
             limit_clause = ""
@@ -3945,9 +4318,100 @@ class SQLAlchemyPostGraph(SharedLogic):
                             to_id=str(row["to_id"]),
                             relation_type=row["relation_type"],
                             space=row.get("space") or "default",
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
+                            created_at=row["created_at"],
+                            updated_at=row["updated_at"],
+                            table_name=table_name,
+                            embedding=emb,
+                            uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            _client=self,
+                        )
+                    )
+                return edges
+            except ProgrammingError:
+                raise TableNotFoundError(f"Edge table '{table_name}' does not exist.")
+
+        if self._bound:
+            return await _op(self.engine_or_connection)
+        else:
+            async with self.engine_or_connection.connect() as conn:
+                return await _op(conn)
+
+    async def get_edges_by_ids(
+        self,
+        table_name: str,
+        realm: str,
+        edge_ids: Sequence[Union[int, str]],
+        *,
+        space: Optional[str] = None,
+        spaces: Optional[Sequence[str]] = None,
+        relation_type: Optional[str] = None,
+        payload_fields: Optional[Sequence[str]] = None,
+        exclude_payload_fields: Optional[Sequence[str]] = None,
+        include_embedding: bool = True,
+        raw_payload: bool = False,
+    ) -> List[Edge]:
+        """Fetch multiple edges by integer ID or FQID in a single ``id = ANY(...)`` query."""
+        self._validate_identifier(table_name)
+        inc_fields, exc_fields = self._validate_payload_projection(
+            payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
+        )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        ids_int = list(dict.fromkeys(self._normalise_ids(edge_ids)))
+        if not ids_int or space_mode == "empty":
+            return []
+        table_ref = self._get_table_ref(table_name, realm)
+
+        async def _op(conn):
+            has_emb = (
+                await self._table_has_embedding(conn, table_name, realm)
+                if include_embedding
+                else False
+            )
+            params: Dict[str, Any] = {"realm": realm, "ids": ids_int}
+            filters = self._space_clause_sa("t", space_mode, space_val, params)
+            if relation_type:
+                params["relation_type"] = relation_type
+                filters += " AND t.relation_type = :relation_type"
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
+            emb_expr = self._embedding_select_clause("t", has_emb)
+            query = f"""
+            SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id,
+                   t.relation_type, {payload_expr}, t.created_at, t.updated_at,
+                   t.uuid::text AS uuid_text{emb_expr}
+            FROM {table_ref} t
+            WHERE t.realm = :realm AND t.id = ANY(CAST(:ids AS bigint[])){filters}
+            ORDER BY t.id ASC
+            """
+            try:
+                result = await conn.execute(text(query), params)
+                rows = result.mappings().all()
+                edges = []
+                for row in rows:
+                    emb = None
+                    if "embedding_text" in row and row["embedding_text"]:
+                        emb = [
+                            float(x)
+                            for x in row["embedding_text"].strip("[]").split(",")
+                            if x.strip()
+                        ]
+                    edges.append(
+                        Edge(
+                            realm=row["realm"],
+                            id=str(row["id"]),
+                            fqid=row["fqid"],
+                            from_id=str(row["from_id"]),
+                            to_id=str(row["to_id"]),
+                            relation_type=row["relation_type"],
+                            space=row.get("space") or "default",
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -3974,21 +4438,34 @@ class SQLAlchemyPostGraph(SharedLogic):
         limit: Optional[int] = None,
         relation_type: Optional[str] = None,
         *,
+        spaces: Optional[Sequence[str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
         """Fetch edges across multiple realms."""
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
+        if not realms or space_mode == "empty":
+            return []
 
         async def _op(conn):
+            supports_jt = self._conn_supports_json_table(conn)
             if self.schema_per_realm:
                 parts = []
                 params: Dict[str, Any] = {}
-                payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+                payload_expr = self._payload_select_expr_sa(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 for i, r in enumerate(realms):
                     tref = self._get_table_ref(table_name, r)
                     has_emb = (
@@ -3998,11 +4475,9 @@ class SQLAlchemyPostGraph(SharedLogic):
                     )
                     rp = f"r{i}"
                     params[rp] = r
-                    extra = ""
-                    if space and space != RESERVED_SPACE_ALL:
-                        sp = f"sp{i}"
-                        params[sp] = space
-                        extra += f" AND (t.space = :{sp} OR (:{sp} = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+                    extra = self._space_clause_sa(
+                        "t", space_mode, space_val, params, param_name=f"sp{i}"
+                    )
                     if relation_type:
                         rt = f"rt{i}"
                         params[rt] = relation_type
@@ -4023,14 +4498,18 @@ class SQLAlchemyPostGraph(SharedLogic):
                     else False
                 )
                 params = {"realms": realms}
-                extra = ""
-                if space and space != RESERVED_SPACE_ALL:
-                    params["space"] = space
-                    extra += " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+                extra = self._space_clause_sa("t", space_mode, space_val, params)
                 if relation_type:
                     params["relation_type"] = relation_type
                     extra += " AND t.relation_type = :relation_type"
-                payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+                payload_expr = self._payload_select_expr_sa(
+                    "t",
+                    inc_fields,
+                    exc_fields,
+                    params,
+                    raw_payload=raw_payload,
+                    supports_json_table=supports_jt,
+                )
                 emb_expr = self._embedding_select_clause("t", has_emb)
                 limit_clause = ""
                 if limit:
@@ -4065,9 +4544,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                             to_id=str(row["to_id"]),
                             relation_type=row["relation_type"],
                             space=row.get("space") or "default",
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -4099,20 +4576,24 @@ class SQLAlchemyPostGraph(SharedLogic):
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        spaces: Optional[Sequence[str]] = None,
+        eq_filters: Optional[Dict[str, Any]] = None,
+        after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
+        before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[Edge]:
         """Find edges whose payload matches the given key-value filters.
 
-        Matching is by JSONB containment; *where*, *order_by* and *descending*
-        behave exactly as on :meth:`find_vertices`. Optional *relation_type*
-        further restricts results.
+        Behaves identically to :meth:`AsyncPostGraph.find_edges`.
         """
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
+        space_mode, space_val = self._resolve_space_filter(space, spaces)
         if order_by is not None:
             self._validate_payload_key(order_by)
         if order_by_column is not None:
@@ -4121,14 +4602,13 @@ class SQLAlchemyPostGraph(SharedLogic):
                     "Pass order_by (a payload key) or order_by_column (a real column), not both."
                 )
             validate_order_column(order_by_column, EDGE_ORDER_COLUMNS)
+        if space_mode == "empty":
+            return []
         table_ref = self._get_table_ref(table_name, realm)
 
         async def _op(conn):
             params: Dict[str, Any] = {"realm": realm}
-            clauses = ""
-            if space and space != RESERVED_SPACE_ALL:
-                params["space"] = space
-                clauses += " AND (t.space = :space OR (:space = 'default' AND (t.space IS NULL OR t.space = 'default')))"
+            clauses = self._space_clause_sa("t", space_mode, space_val, params)
             if relation_type:
                 params["relation_type"] = relation_type
                 clauses += " AND t.relation_type = :relation_type"
@@ -4140,26 +4620,34 @@ class SQLAlchemyPostGraph(SharedLogic):
                 pname = f"fabs{i}"
                 params[pname] = key
                 clauses += f" AND NOT jsonb_exists(t.payload, :{pname})"
+            clauses += self._compile_eq_filters_sa(
+                eq_filters, params, validate_payload_key=self._validate_payload_key
+            )
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
-            if order_by_column is not None:
-                # A real column, no payload accessor and no tie-break. For `id`
-                # this is a backwards walk of PRIMARY KEY (realm, id).
-                direction = "DESC" if descending else "ASC"
-                order_clause = f"ORDER BY t.{order_by_column} {direction}"
-            elif order_by is not None:
-                acc = f"t.payload->>'{order_by}'"
-                if order_by in numeric_keys:
-                    acc = f"({acc})::numeric"
-                order_clause = f"ORDER BY {acc} {'DESC' if descending else 'ASC'}, t.id ASC"
-            else:
-                order_clause = "ORDER BY t.id ASC"
+            cursor_sql, order_clause = self._compile_order_and_cursors_sa(
+                order_by=order_by,
+                order_by_column=order_by_column,
+                descending=descending,
+                numeric_keys=numeric_keys,
+                after_cursor=after_cursor,
+                before_cursor=before_cursor,
+                params=params,
+            )
+            clauses += cursor_sql
             has_emb = (
                 await self._table_has_embedding(conn, table_name, realm)
                 if include_embedding
                 else False
             )
-            payload_expr = self._payload_select_expr_sa("t", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "t",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("t", has_emb)
             limit_clause = ""
             if limit:
@@ -4194,9 +4682,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                             to_id=str(row["to_id"]),
                             relation_type=row["relation_type"],
                             space=row.get("space") or "default",
-                            payload=row["payload"]
-                            if isinstance(row["payload"], dict)
-                            else json.loads(row["payload"]),
+                            payload=self._decode_payload(row["payload"], raw_payload),
                             created_at=row["created_at"],
                             updated_at=row["updated_at"],
                             table_name=table_name,
@@ -5077,55 +5563,63 @@ class SQLAlchemyPostGraph(SharedLogic):
                     f"was not stored. Recreate '{table_name}' with a vector_dim to enable it."
                 )
 
-            if vec_str and has_emb:
-                if timestamp:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload, timestamp, embedding)
-                    VALUES (:realm, :id, CAST(:payload AS JSONB), :timestamp, CAST(:vec AS vector))
-                    RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
-                    """
-                    row = await self._fetchrow(
-                        conn,
-                        query,
-                        realm=realm,
-                        id=v_id_int,
-                        payload=payload_json,
-                        timestamp=timestamp,
-                        vec=vec_str,
-                    )
+            try:
+                if vec_str and has_emb:
+                    if timestamp:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload, timestamp, embedding)
+                        VALUES (:realm, :id, CAST(:payload AS JSONB), :timestamp, CAST(:vec AS vector))
+                        RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
+                        """
+                        row = await self._fetchrow(
+                            conn,
+                            query,
+                            realm=realm,
+                            id=v_id_int,
+                            payload=payload_json,
+                            timestamp=timestamp,
+                            vec=vec_str,
+                        )
+                    else:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload, embedding)
+                        VALUES (:realm, :id, CAST(:payload AS JSONB), CAST(:vec AS vector))
+                        RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
+                        """
+                        row = await self._fetchrow(
+                            conn, query, realm=realm, id=v_id_int, payload=payload_json, vec=vec_str
+                        )
                 else:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload, embedding)
-                    VALUES (:realm, :id, CAST(:payload AS JSONB), CAST(:vec AS vector))
-                    RETURNING data_id, realm, id, payload, timestamp, CAST(embedding AS TEXT) AS embedding_text
-                    """
-                    row = await self._fetchrow(
-                        conn, query, realm=realm, id=v_id_int, payload=payload_json, vec=vec_str
+                    if timestamp:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload, timestamp)
+                        VALUES (:realm, :id, CAST(:payload AS JSONB), :timestamp)
+                        RETURNING data_id, realm, id, payload, timestamp
+                        """
+                        row = await self._fetchrow(
+                            conn,
+                            query,
+                            realm=realm,
+                            id=v_id_int,
+                            payload=payload_json,
+                            timestamp=timestamp,
+                        )
+                    else:
+                        query = f"""
+                        INSERT INTO {data_table_ref} (realm, id, payload)
+                        VALUES (:realm, :id, CAST(:payload AS JSONB))
+                        RETURNING data_id, realm, id, payload, timestamp
+                        """
+                        row = await self._fetchrow(
+                            conn, query, realm=realm, id=v_id_int, payload=payload_json
+                        )
+            except ProgrammingError as e:
+                if "does not exist" in str(e).lower():
+                    raise TableNotFoundError(
+                        f"Data table '{table_name}_data' does not exist "
+                        f"(was '{table_name}' created with history=False?)."
                     )
-            else:
-                if timestamp:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload, timestamp)
-                    VALUES (:realm, :id, CAST(:payload AS JSONB), :timestamp)
-                    RETURNING data_id, realm, id, payload, timestamp
-                    """
-                    row = await self._fetchrow(
-                        conn,
-                        query,
-                        realm=realm,
-                        id=v_id_int,
-                        payload=payload_json,
-                        timestamp=timestamp,
-                    )
-                else:
-                    query = f"""
-                    INSERT INTO {data_table_ref} (realm, id, payload)
-                    VALUES (:realm, :id, CAST(:payload AS JSONB))
-                    RETURNING data_id, realm, id, payload, timestamp
-                    """
-                    row = await self._fetchrow(
-                        conn, query, realm=realm, id=v_id_int, payload=payload_json
-                    )
+                raise PostGraphError(f"Programming error: {e}")
 
             emb = None
             if "embedding_text" in row and row["embedding_text"]:
@@ -5154,6 +5648,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[DataRecord]:
         """Fetch append-only data records for a vertex sorted by timestamp descending."""
         self._validate_identifier(table_name)
@@ -5171,7 +5666,14 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "id": v_id_int}
-            payload_expr = self._payload_select_expr_sa("d", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "d",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("d", has_emb)
             limit_clause = ""
             if limit and limit > 0:
@@ -5184,7 +5686,15 @@ class SQLAlchemyPostGraph(SharedLogic):
             ORDER BY d.timestamp DESC, d.data_id DESC
             {limit_clause}
             """
-            rows = await self._fetch(conn, query, **params)
+            try:
+                rows = await self._fetch(conn, query, **params)
+            except ProgrammingError as e:
+                if "does not exist" in str(e).lower():
+                    raise TableNotFoundError(
+                        f"Data table '{table_name}_data' does not exist "
+                        f"(was '{table_name}' created with history=False?)."
+                    )
+                raise PostGraphError(f"Programming error: {e}")
             results = []
             for r in rows:
                 emb = None
@@ -5197,9 +5707,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                         data_id=str(r["data_id"]),
                         realm=r["realm"],
                         id=str(r["id"]),
-                        payload=r["payload"]
-                        if isinstance(r["payload"], dict)
-                        else json.loads(r["payload"]),
+                        payload=self._decode_payload(r["payload"], raw_payload),
                         timestamp=r["timestamp"],
                         embedding=emb,
                     )
@@ -5221,6 +5729,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Fetch the latest append-only data record (version) for a vertex."""
         records = await self.get_vertex_data(
@@ -5231,6 +5740,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
         return records[0] if records else None
 
@@ -5243,6 +5753,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Query a specific data entry / version by its sequential data_id."""
         self._validate_identifier(table_name)
@@ -5260,14 +5771,29 @@ class SQLAlchemyPostGraph(SharedLogic):
                 else False
             )
             params: Dict[str, Any] = {"realm": realm, "data_id": d_id_int}
-            payload_expr = self._payload_select_expr_sa("d", inc_fields, exc_fields, params)
+            payload_expr = self._payload_select_expr_sa(
+                "d",
+                inc_fields,
+                exc_fields,
+                params,
+                raw_payload=raw_payload,
+                supports_json_table=self._conn_supports_json_table(conn),
+            )
             emb_expr = self._embedding_select_clause("d", has_emb)
             query = f"""
             SELECT d.data_id, d.realm, d.id, {payload_expr}, d.timestamp{emb_expr}
             FROM {data_table_ref} d
             WHERE d.realm = :realm AND d.data_id = :data_id
             """
-            r = await self._fetchrow(conn, query, **params)
+            try:
+                r = await self._fetchrow(conn, query, **params)
+            except ProgrammingError as e:
+                if "does not exist" in str(e).lower():
+                    raise TableNotFoundError(
+                        f"Data table '{table_name}_data' does not exist "
+                        f"(was '{table_name}' created with history=False?)."
+                    )
+                raise PostGraphError(f"Programming error: {e}")
             if not r:
                 return None
             emb = None
@@ -5277,9 +5803,7 @@ class SQLAlchemyPostGraph(SharedLogic):
                 data_id=str(r["data_id"]),
                 realm=r["realm"],
                 id=str(r["id"]),
-                payload=r["payload"]
-                if isinstance(r["payload"], dict)
-                else json.loads(r["payload"]),
+                payload=self._decode_payload(r["payload"], raw_payload),
                 timestamp=r["timestamp"],
                 embedding=emb,
             )
@@ -5321,6 +5845,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> List[DataRecord]:
         """Fetch append-only data records for an edge sorted by timestamp descending."""
         return await self.get_vertex_data(
@@ -5331,6 +5856,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_latest_edge_data(
@@ -5342,6 +5868,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Fetch the latest append-only data record for an edge."""
         return await self.get_latest_vertex_data(
@@ -5351,6 +5878,7 @@ class SQLAlchemyPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )
 
     async def get_edge_data_by_id(
@@ -5362,6 +5890,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        raw_payload: bool = False,
     ) -> Optional[DataRecord]:
         """Query a specific data entry by its sequential data_id for an edge."""
         return await self.get_vertex_data_by_id(
@@ -5371,4 +5900,5 @@ class SQLAlchemyPostGraph(SharedLogic):
             payload_fields=payload_fields,
             exclude_payload_fields=exclude_payload_fields,
             include_embedding=include_embedding,
+            raw_payload=raw_payload,
         )

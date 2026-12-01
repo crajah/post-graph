@@ -328,34 +328,57 @@ the numeric cast when a numeric predicate references the same key.
 `delete_realm`. `create_payload_index(..., numeric=True)` indexes the cast
 expression; idempotent, deterministically named.
 
-### Server-Side Payload & Embedding Projection (`payload_fields` / `exclude_payload_fields` / `include_embedding`)
+### Server-Side Payload & Embedding Projection (`payload_fields` / `exclude_payload_fields` / `include_embedding` / `raw_payload`)
 
-When rows carry large JSONB values (transcripts, extracted documents, raw tool outputs) alongside compact metadata, listing or polling should not transfer 30+ KB TOAST payloads or 1536-float embeddings that the caller never reads. Every vertex, edge, search, and `_data` read surface accepts three keyword-only projection controls across both `AsyncPostGraph` and `SQLAlchemyPostGraph`:
+When rows carry large JSONB values (transcripts, extracted documents, raw tool outputs) alongside compact metadata, listing or polling should not transfer 30+ KB TOAST payloads or 1536-float embeddings that the caller never reads. Every vertex, edge, search, and `_data` read surface accepts four keyword-only projection controls across both `AsyncPostGraph` and `SQLAlchemyPostGraph`:
 
 ```python
-# Project only summary keys (single JSONB detoast; omits absent keys, preserves explicit JSON null)
-sessions = await pg.find_vertices(
-    "sessions",
+# Project top-level or nested dot-path keys (PostgreSQL 17+ JSON_TABLE single detoast;
+# PG 16 direct -> / #> extraction; zero jsonb_each SubPlans)
+jurors = await pg.find_vertices(
+    "jurors",
     realm=realm,
+    spaces=["case:a", "case:b"],
     order_by_column="updated_at",
     descending=True,
     limit=100,
-    payload_fields=["title", "status", "ended_at"],
+    payload_fields=["identity.display_name", "identity.seat", "verdict.outcome"],
     include_embedding=False,
 )
 
-# Or strip one heavy key server-side via PostgreSQL's `payload - text[]` operator
+# Or strip top-level / nested keys server-side via `- text[]` and `#- ARRAY[...]`
 docs = await pg.get_vertices(
     "documents",
     realm=realm,
-    exclude_payload_fields=["raw_transcript"],
+    exclude_payload_fields=["raw_transcript", "persona.traits"],
     include_embedding=False,
+)
+
+# Or pass UTF-8 JSON bytes straight through to HTTP/JSON responses without json.loads()
+raw_rows = await pg.find_vertices(
+    "turns",
+    realm=realm,
+    space="case:a",
+    payload_fields=["turn_index", "speaker"],
+    include_embedding=False,
+    raw_payload=True,
 )
 ```
 
-- **Mutually exclusive & validated:** passing both `payload_fields` and `exclude_payload_fields` (or a bare `str` instead of a sequence) raises `PostGraphError`; every field name is validated with the same rules as `where`.
-- **`JSON_NULL` vs `ABSENT` preserved:** `payload_fields` keeps keys holding an explicit JSON `null` (`{"ended_at": None}`) while omitting keys that are absent from the stored row; `payload_fields=[]` returns `payload={}` without detoasting the JSONB column at all.
-- **Consistent across every read surface:** `get_vertex`, `get_vertex_by_uuid`, `get_vertices`, `get_vertices_multi_realm`, `newest_vertex`, `find_vertices`, `get_edge`, `get_edge_by_uuid`, `get_edges`, `get_edges_multi_realm`, `find_edges`, `vector_search`, `vector_search_edges`, `fulltext_search_vertices`, `fulltext_search_edges`, `get_vertex_data`, `get_latest_vertex_data`, `get_vertex_data_by_id`, `get_edge_data`, `get_latest_edge_data`, `get_edge_data_by_id` (plus `vertex.get_data*` and `edge.get_data*`).
+- **Mutually exclusive & validated:** passing both `payload_fields` and `exclude_payload_fields` (or a bare `str` instead of a sequence) raises `PostGraphError`; every dot-path segment is validated with the same rules as `where`.
+- **`JSON_NULL` vs `ABSENT` preserved:** `payload_fields` keeps keys holding an explicit JSON `null` (`{"ended_at": None}`) while omitting absent keys and empty parent objects; `payload_fields=[]` returns `payload={}` without detoasting the JSONB column at all.
+- **Zero `jsonb_each`:** on PostgreSQL 17+ (including PG 18), `payload_fields` compiles to a single-detoast `JSON_TABLE` (`strict $."..." NULL ON EMPTY NULL ON ERROR`); on PostgreSQL 16 it falls back to direct `->` / `#>` extraction with identical semantics.
+- **Consistent across every read surface:** `get_vertex`, `get_vertex_by_uuid`, `get_vertices`, `get_vertices_by_ids`, `get_vertices_multi_realm`, `newest_vertex`, `find_vertices`, `get_edge`, `get_edge_by_uuid`, `get_edges`, `get_edges_by_ids`, `get_edges_multi_realm`, `find_edges`, `vector_search`, `vector_search_edges`, `fulltext_search_vertices`, `fulltext_search_edges`, `get_vertex_data`, `get_latest_vertex_data`, `get_vertex_data_by_id`, `get_edge_data`, `get_latest_edge_data`, `get_edge_data_by_id` (plus `vertex.get_data*` and `edge.get_data*`).
+
+### High-Throughput Batch Reads, Watermarks, Cursor Pagination & Lean Tables (`1.17.0`)
+
+- **Multi-space batching (`spaces=`):** pass `spaces=["case:a", "case:b"]` (mutually exclusive with `space=`) on any vertex, edge, search, count, or watermark read to emit `t.space = ANY($N::text[])` in one query (`spaces=[]` short-circuits with zero SQL). Single non-default `space=` emits plain `t.space = $N` without a redundant `default` `OR` branch.
+- **Read-only session batching (`reading()`):** `async with pg.reading() as ro:` acquires one connection and opens a PostgreSQL `READ ONLY` transaction (or reuses an existing outer transaction such as an RLS role-assuming pool) across multiple reads, sharing caches and poisoning `ro` on exit.
+- **Single-query change digests (`table_watermarks`):** `await pg.table_watermarks(tables, realm, space=..., spaces=...)` returns `Dict[str, TableWatermark(row_count, max_id, max_updated_at)]` via one `UNION ALL` aggregate query without reading JSONB payloads, honoring `FORCE RLS`.
+- **Batch lookup by ID (`get_vertices_by_ids` / `get_edges_by_ids`):** fetches multiple integer IDs or FQIDs in a single `t.id = ANY($2::bigint[])` query with full projection, space filtering, and `raw_payload` support.
+- **Keyset pagination (`after_cursor` / `before_cursor`):** `find_vertices` and `find_edges` accept `(sort_val, id)` tuples (or scalar `id` when ordering by `id`) to paginate with `(sort_expr, t.id) > ($N, $M)` / `<` and zero `OFFSET` scans.
+- **B-tree index-aligned scalar equality (`eq_filters=`):** `find_vertices`, `count_vertices`, `find_edges`, and `count_edges` accept `eq_filters={"entity_key": "foo", "seq": 10}`, compiling directly to `(t.payload->>'k') = $N` / `((t.payload->>'k')::numeric) = $N::numeric` to hit `create_payload_index` B-tree indexes.
+- **Lean table options & outgoing edge index:** `create_vertex_table` and `create_edge_table` accept `temporal_keys=()` (skip default `t_created`/`t_expired` generated columns), `history=False` (skip `{table}_data` shadow table), and `gin_opclass="jsonb_ops" | "jsonb_path_ops" | None`. `create_edge_table` creates both `idx_{table}_from (realm, from_id)` and `idx_{table}_to (realm, to_id)`.
 
 ## 🔌 Connection Pooling for Fleets
 

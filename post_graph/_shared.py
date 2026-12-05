@@ -18,6 +18,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+from post_graph._signals_engine import SignalsMixin
 from post_graph.errors import PostGraphError, ReservedSpaceError, UniqueConstraintError
 from post_graph.models import ABSENT, JSON_NULL
 
@@ -70,7 +71,7 @@ MAX_IDENTIFIER_BYTES = 63
 _IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
-class SharedLogic:
+class SharedLogic(SignalsMixin):
     """Mixin of the rules both clients follow."""
 
     MAX_IDENTIFIER_BYTES = MAX_IDENTIFIER_BYTES
@@ -483,6 +484,19 @@ class SharedLogic:
             return f', CAST({alias}."{column_name}" AS TEXT) AS embedding_text'
         if union_branch:
             return ", CAST(NULL AS TEXT) AS embedding_text"
+        return ""
+
+    @staticmethod
+    def _signals_select_clause(
+        alias: str,
+        has_sig: bool,
+        *,
+        union_branch: bool = False,
+    ) -> str:
+        if has_sig:
+            return f", {alias}.signals AS signals"
+        if union_branch:
+            return ", CAST(NULL AS JSONB) AS signals"
         return ""
 
     # ---------------------------------------------- projection & raw payload

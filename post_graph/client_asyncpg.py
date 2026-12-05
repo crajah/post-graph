@@ -26,6 +26,7 @@ from post_graph._shared import (
     RESERVED_SPACE_ALL,
     SharedLogic,
 )
+from post_graph._signals_engine import compile_named_to_asyncpg
 from post_graph._wire import (
     WireBytesCallback,
     connection_wire_bytes,
@@ -55,6 +56,7 @@ from post_graph.models import (
     TableWatermark,
     Vertex,
 )
+from post_graph.signals import RipplePolicy, decode_signals, utc_now
 
 logger = logging.getLogger("post_graph")
 
@@ -685,6 +687,28 @@ class AsyncPostGraph(SharedLogic):
         """Return True if the given table has an 'embedding' column."""
         return await self._table_has_column(conn, table_name, realm, "embedding")
 
+    async def _sig_fetch(self, conn, sql: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        compiled, args = compile_named_to_asyncpg(sql, params)
+        rows = await conn.fetch(compiled, *args)
+        return [dict(r) for r in rows]
+
+    async def _sig_fetchrow(
+        self, conn, sql: str, params: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        compiled, args = compile_named_to_asyncpg(sql, params)
+        row = await conn.fetchrow(compiled, *args)
+        return dict(row) if row is not None else None
+
+    async def _sig_execute(self, conn, sql: str, params: Dict[str, Any]) -> None:
+        compiled, args = compile_named_to_asyncpg(sql, params)
+        await conn.execute(compiled, *args)
+
+    async def _sig_execute_ddl(self, ddl: str) -> None:
+        await self._execute_ddl(ddl)
+
+    async def _sig_get_edge_schema(self, conn, edge_table: str, realm: str) -> Dict[str, str]:
+        return await self.get_edge_schema(edge_table, realm=realm, conn=conn)
+
     async def _add_vector_column(
         self,
         table_name: str,
@@ -968,6 +992,7 @@ class AsyncPostGraph(SharedLogic):
             scoped._schema_cache = self._schema_cache
             scoped._promoted_cache = self._promoted_cache
             scoped._column_cache = self._col_cache_dict()
+            scoped._signal_specs = self._signal_specs_dict()
             scoped._pg_supports_json_table = self._pg_supports_json_table
             framing_tx = 0
             framing_rx = 0
@@ -1086,6 +1111,7 @@ class AsyncPostGraph(SharedLogic):
             scoped._schema_cache = self._schema_cache
             scoped._promoted_cache = self._promoted_cache
             scoped._column_cache = self._col_cache_dict()
+            scoped._signal_specs = self._signal_specs_dict()
             scoped._pg_supports_json_table = self._pg_supports_json_table
             framing_tx = 0
             framing_rx = 0
@@ -1447,6 +1473,7 @@ class AsyncPostGraph(SharedLogic):
         audited: bool = True,
         history: bool = True,
         gin_opclass: Optional[str] = "jsonb_ops",
+        signals: bool = False,
     ):
         """Create a new vertex table and its associated shadow tables, indexes, and triggers.
 
@@ -1574,6 +1601,13 @@ class AsyncPostGraph(SharedLogic):
         await self._execute_ddl(
             f'CREATE UNIQUE INDEX IF NOT EXISTS "idx_{table_name}_uuid" ON {table_ref} (uuid);'
         )
+        if signals:
+            await self._execute_ddl(
+                f"ALTER TABLE {table_ref} ADD COLUMN IF NOT EXISTS signals JSONB NOT NULL DEFAULT '{{}}'::jsonb;"
+            )
+            self._store_cached_column(realm, table_name, "signals", True)
+        elif self._lookup_cached_column(realm, table_name, "signals") is not True:
+            self._store_cached_column(realm, table_name, "signals", False)
 
         # Hot payload keys as generated, indexed columns. Maintained by
         # PostgreSQL from payload, so writers are unaffected; see promoted.py.
@@ -1686,6 +1720,7 @@ class AsyncPostGraph(SharedLogic):
         audited: bool = True,
         history: bool = True,
         gin_opclass: Optional[str] = "jsonb_ops",
+        signals: bool = False,
     ):
         """Create a new edge table linking two vertex tables, plus shadow tables and constraints.
 
@@ -1784,6 +1819,13 @@ class AsyncPostGraph(SharedLogic):
         await self._execute_ddl(
             f'CREATE UNIQUE INDEX IF NOT EXISTS "idx_{table_name}_uuid" ON {table_ref} (uuid);'
         )
+        if signals:
+            await self._execute_ddl(
+                f"ALTER TABLE {table_ref} ADD COLUMN IF NOT EXISTS signals JSONB NOT NULL DEFAULT '{{}}'::jsonb;"
+            )
+            self._store_cached_column(realm, table_name, "signals", True)
+        elif self._lookup_cached_column(realm, table_name, "signals") is not True:
+            self._store_cached_column(realm, table_name, "signals", False)
 
         # Hot payload keys as generated, indexed columns. Maintained by
         # PostgreSQL from payload, so writers are unaffected; see promoted.py.
@@ -2555,6 +2597,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """Fetch a vertex by realm and id or uuid.
@@ -2575,6 +2618,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                include_signals=include_signals,
                 raw_payload=raw_payload,
             )
             if strict and result is None:
@@ -2593,6 +2637,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                include_signals=include_signals,
                 raw_payload=raw_payload,
             )
             if strict and result is None:
@@ -2609,6 +2654,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm, v_id_int]
             payload_expr = self._payload_select_expr_asyncpg(
                 "t",
@@ -2619,9 +2669,10 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1 AND t.id = $2
             """
@@ -2647,6 +2698,7 @@ class AsyncPostGraph(SharedLogic):
                     table_name=table_name,
                     embedding=emb,
                     uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                    signals=decode_signals(row["signals"]) if has_sig else None,
                     _client=self,
                 )
             except asyncpg.UndefinedTableError:
@@ -2670,6 +2722,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> List[Vertex]:
         """Fetch all vertices in a realm, optionally filtered by ``space`` or ``spaces``."""
@@ -2688,6 +2741,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm]
             space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
 
@@ -2700,6 +2758,7 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
 
             limit_clause = ""
             if limit:
@@ -2708,7 +2767,7 @@ class AsyncPostGraph(SharedLogic):
 
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1{space_clause}
             ORDER BY t.id ASC{limit_clause}
@@ -2736,6 +2795,7 @@ class AsyncPostGraph(SharedLogic):
                             table_name=table_name,
                             embedding=emb,
                             uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            signals=decode_signals(row["signals"]) if has_sig else None,
                             _client=self,
                         )
                     )
@@ -2756,6 +2816,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> List[Vertex]:
         """Fetch multiple vertices by integer ID or FQID in a single ``id = ANY($2::bigint[])`` query."""
@@ -2775,6 +2836,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm, ids_int]
             space_clause = self._space_clause_asyncpg("t", space_mode, space_val, params)
             payload_expr = self._payload_select_expr_asyncpg(
@@ -2786,9 +2852,10 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1 AND t.id = ANY($2::bigint[]){space_clause}
             ORDER BY t.id ASC
@@ -2816,6 +2883,7 @@ class AsyncPostGraph(SharedLogic):
                             table_name=table_name,
                             embedding=emb,
                             uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            signals=decode_signals(row["signals"]) if has_sig else None,
                             _client=self,
                         )
                     )
@@ -3080,6 +3148,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """The most recently inserted row of a vertex table, or None if empty.
@@ -3106,6 +3175,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                include_signals=include_signals,
                 raw_payload=raw_payload,
             )
         return rows[0] if rows else None
@@ -3129,6 +3199,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> List[Vertex]:
         """Find vertices whose payload matches the given key-value filters.
@@ -3199,6 +3270,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             payload_expr = self._payload_select_expr_asyncpg(
                 "t",
                 inc_fields,
@@ -3208,13 +3284,14 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             limit_clause = ""
             if limit:
                 params.append(limit)
                 limit_clause = f" LIMIT ${len(params)}"
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1{clauses}
             {order_clause}{limit_clause}
@@ -3242,6 +3319,7 @@ class AsyncPostGraph(SharedLogic):
                             table_name=table_name,
                             embedding=emb,
                             uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            signals=decode_signals(row["signals"]) if has_sig else None,
                             _client=self,
                         )
                     )
@@ -3494,6 +3572,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> Optional[Vertex]:
         """Fetch a vertex record by its UUID.
@@ -3513,6 +3592,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm, uuid_str]
             payload_expr = self._payload_select_expr_asyncpg(
                 "t",
@@ -3523,9 +3607,10 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1 AND t.uuid = $2::uuid
             """
@@ -3551,6 +3636,7 @@ class AsyncPostGraph(SharedLogic):
                     table_name=table_name,
                     embedding=emb,
                     uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                    signals=decode_signals(row["signals"]) if has_sig else None,
                     _client=self,
                 )
             except asyncpg.UndefinedTableError:
@@ -4112,6 +4198,8 @@ class AsyncPostGraph(SharedLogic):
         space: Optional[str] = "default",
         embedding: Optional[List[float]] = None,
         sync_sequence: bool = True,
+        propagate_signals: bool = False,
+        signal_policy: Optional[RipplePolicy] = None,
     ) -> Edge:
         """Add a new edge. Raises TableExistsError if it already exists.
 
@@ -4218,7 +4306,7 @@ class AsyncPostGraph(SharedLogic):
                     emb = [
                         float(x) for x in row["embedding_text"].strip("[]").split(",") if x.strip()
                     ]
-                return Edge(
+                edge_obj = Edge(
                     realm=row["realm"],
                     id=str(row["id"]),
                     fqid=row["fqid"],
@@ -4236,6 +4324,16 @@ class AsyncPostGraph(SharedLogic):
                     uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
                     _client=self,
                 )
+                if propagate_signals:
+                    await self._propagate_across_edge_on_conn(
+                        conn,
+                        table_name,
+                        realm,
+                        edge_obj,
+                        policy=signal_policy,
+                        ts_now=utc_now(),
+                    )
+                return edge_obj
             except asyncpg.UniqueViolationError as e:
                 raise self._unique_error(
                     e, kind="Edge", record_id=e_id_str, table_name=table_name, realm=realm
@@ -4435,6 +4533,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> Optional[Edge]:
         """Fetch an edge by realm and id or uuid.
@@ -4455,6 +4554,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                include_signals=include_signals,
                 raw_payload=raw_payload,
             )
             if strict and result is None:
@@ -4471,6 +4571,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm, e_str]
             payload_expr = self._payload_select_expr_asyncpg(
                 "t",
@@ -4481,9 +4586,10 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
-                   {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr}
+                   {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1 AND ((CASE WHEN $2 ~ '^[0-9]+$' THEN t.id = $2::bigint ELSE FALSE END) OR t.fqid = $2)
             """
@@ -4502,6 +4608,7 @@ class AsyncPostGraph(SharedLogic):
                 payload_fields=payload_fields,
                 exclude_payload_fields=exclude_payload_fields,
                 include_embedding=include_embedding,
+                include_signals=include_signals,
                 raw_payload=raw_payload,
             )
             if strict and result is None:
@@ -4527,6 +4634,7 @@ class AsyncPostGraph(SharedLogic):
             table_name=table_name,
             embedding=emb,
             uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+            signals=decode_signals(row["signals"]) if "signals" in row else None,
             _client=self,
         )
 
@@ -4540,6 +4648,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> Optional[Edge]:
         """Fetch an edge record by its UUID.
@@ -4559,6 +4668,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm, uuid_str]
             payload_expr = self._payload_select_expr_asyncpg(
                 "t",
@@ -4569,9 +4683,10 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id, t.relation_type,
-                   {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr}
+                   {payload_expr}, t.created_at, t.updated_at, t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1 AND t.uuid = $2::uuid
             """
@@ -4598,6 +4713,7 @@ class AsyncPostGraph(SharedLogic):
                     table_name=table_name,
                     embedding=emb,
                     uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                    signals=decode_signals(row["signals"]) if has_sig else None,
                     _client=self,
                 )
             except asyncpg.UndefinedTableError:
@@ -4624,6 +4740,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> List[Edge]:
         """Fetch all edges in a realm, optionally filtered by space(s) and relation_type."""
@@ -4642,6 +4759,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm]
             filters = self._space_clause_asyncpg("t", space_mode, space_val, params)
             if relation_type:
@@ -4657,6 +4779,7 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
 
             limit_clause = ""
             if limit:
@@ -4666,7 +4789,7 @@ class AsyncPostGraph(SharedLogic):
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id,
                    t.relation_type, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1{filters}
             ORDER BY t.id ASC{limit_clause}
@@ -4697,6 +4820,7 @@ class AsyncPostGraph(SharedLogic):
                             table_name=table_name,
                             embedding=emb,
                             uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            signals=decode_signals(row["signals"]) if has_sig else None,
                             _client=self,
                         )
                     )
@@ -4718,6 +4842,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> List[Edge]:
         """Fetch multiple edges by integer ID or FQID in a single ``id = ANY($2::bigint[])`` query."""
@@ -4737,6 +4862,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             params: list = [realm, ids_int]
             filters = self._space_clause_asyncpg("t", space_mode, space_val, params)
             if relation_type:
@@ -4751,10 +4881,11 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id,
                    t.relation_type, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1 AND t.id = ANY($2::bigint[]){filters}
             ORDER BY t.id ASC
@@ -4785,6 +4916,7 @@ class AsyncPostGraph(SharedLogic):
                             table_name=table_name,
                             embedding=emb,
                             uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            signals=decode_signals(row["signals"]) if has_sig else None,
                             _client=self,
                         )
                     )
@@ -4943,6 +5075,7 @@ class AsyncPostGraph(SharedLogic):
         payload_fields: Optional[Sequence[str]] = None,
         exclude_payload_fields: Optional[Sequence[str]] = None,
         include_embedding: bool = True,
+        include_signals: bool = True,
         raw_payload: bool = False,
     ) -> List[Edge]:
         """Find edges whose payload matches the given key-value filters.
@@ -5003,6 +5136,11 @@ class AsyncPostGraph(SharedLogic):
                 if include_embedding
                 else False
             )
+            has_sig = (
+                await self._table_has_signals(conn, table_name, realm)
+                if include_signals
+                else False
+            )
             payload_expr = self._payload_select_expr_asyncpg(
                 "t",
                 inc_fields,
@@ -5012,6 +5150,7 @@ class AsyncPostGraph(SharedLogic):
                 supports_json_table=self._conn_supports_json_table(conn),
             )
             emb_expr = self._embedding_select_clause("t", has_emb)
+            sig_expr = self._signals_select_clause("t", has_sig)
             limit_clause = ""
             if limit:
                 params.append(limit)
@@ -5019,7 +5158,7 @@ class AsyncPostGraph(SharedLogic):
             query = f"""
             SELECT t.realm, t.id, t.space, t.fqid, t.from_id, t.to_id,
                    t.relation_type, {payload_expr}, t.created_at, t.updated_at,
-                   t.uuid::text AS uuid_text{emb_expr}
+                   t.uuid::text AS uuid_text{emb_expr}{sig_expr}
             FROM {table_ref} t
             WHERE t.realm = $1{clauses}
             {order_clause}{limit_clause}
@@ -5050,6 +5189,7 @@ class AsyncPostGraph(SharedLogic):
                             table_name=table_name,
                             embedding=emb,
                             uuid=str(row["uuid_text"]) if row.get("uuid_text") else None,
+                            signals=decode_signals(row["signals"]) if has_sig else None,
                             _client=self,
                         )
                     )

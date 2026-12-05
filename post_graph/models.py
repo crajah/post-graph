@@ -47,11 +47,47 @@ class Vertex:
     embedding: Optional[List[float]] = None
     embeddings: Optional[Dict[str, List[float]]] = None
     uuid: Optional[str] = None
+    signals: Optional[Dict[str, Any]] = None
     _client: Optional[Any] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.fqid is None and self.realm and self.table_name and self.id:
             self.fqid = f"{self.realm}/{self.table_name}/{self.id}"
+
+    def signal_breakdown(
+        self,
+        name: str,
+        *,
+        now: Optional[datetime] = None,
+        squash: Optional[str] = None,
+        half_life_seconds: Optional[float] = None,
+    ):
+        """Return a decayed ``SignalReading`` breakdown for channel *name*."""
+        from post_graph.signals import evaluate_signal_channel
+
+        return evaluate_signal_channel(
+            self.signals,
+            name,
+            now=now,
+            squash=squash,
+            half_life_seconds=half_life_seconds,
+        )
+
+    def signal_value(
+        self,
+        name: str,
+        *,
+        now: Optional[datetime] = None,
+        squash: Optional[str] = None,
+        half_life_seconds: Optional[float] = None,
+    ) -> float:
+        """Return the bounded decayed signal value in ``[-1.0, 1.0]`` for channel *name*."""
+        return self.signal_breakdown(
+            name,
+            now=now,
+            squash=squash,
+            half_life_seconds=half_life_seconds,
+        ).value
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert the Vertex object to a dictionary."""
@@ -69,6 +105,8 @@ class Vertex:
         }
         if self.embeddings:
             d["embeddings"] = self.embeddings
+        if self.signals is not None:
+            d["signals"] = self.signals
         return d
 
     async def to(self, edge_table: str, direction: str = 'out') -> List['TraversalStep']:
@@ -269,11 +307,47 @@ class Edge:
     embedding: Optional[List[float]] = None
     embeddings: Optional[Dict[str, List[float]]] = None
     uuid: Optional[str] = None
+    signals: Optional[Dict[str, Any]] = None
     _client: Optional[Any] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.fqid is None and self.realm and self.table_name and self.id:
             self.fqid = f"{self.realm}/{self.table_name}/{self.id}"
+
+    def signal_breakdown(
+        self,
+        name: str,
+        *,
+        now: Optional[datetime] = None,
+        squash: Optional[str] = None,
+        half_life_seconds: Optional[float] = None,
+    ):
+        """Return a decayed ``SignalReading`` breakdown for channel *name*."""
+        from post_graph.signals import evaluate_signal_channel
+
+        return evaluate_signal_channel(
+            self.signals,
+            name,
+            now=now,
+            squash=squash,
+            half_life_seconds=half_life_seconds,
+        )
+
+    def signal_value(
+        self,
+        name: str,
+        *,
+        now: Optional[datetime] = None,
+        squash: Optional[str] = None,
+        half_life_seconds: Optional[float] = None,
+    ) -> float:
+        """Return the bounded decayed signal value in ``[-1.0, 1.0]`` for channel *name*."""
+        return self.signal_breakdown(
+            name,
+            now=now,
+            squash=squash,
+            half_life_seconds=half_life_seconds,
+        ).value
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert the Edge object to a dictionary."""
@@ -294,6 +368,8 @@ class Edge:
         }
         if self.embeddings:
             d["embeddings"] = self.embeddings
+        if self.signals is not None:
+            d["signals"] = self.signals
         return d
 
     async def delete(self, user_id: Optional[str] = None) -> bool:

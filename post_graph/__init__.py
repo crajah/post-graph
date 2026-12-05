@@ -35,6 +35,18 @@ from post_graph.models import (
     TraversalStep,
     Vertex,
 )
+from post_graph.signals import (
+    DEFAULT_SIGNAL_SPEC_TABLE,
+    InferredSignal,
+    RipplePolicy,
+    RippleReceipt,
+    SignalReading,
+    SignalSpec,
+    apply_squash,
+    decay_latent,
+    evaluate_signal_channel,
+    inverse_squash,
+)
 
 try:
     from post_graph.client_sqlalchemy import SQLAlchemyPostGraph
@@ -76,6 +88,16 @@ __all__ = [
     "DataRecord",
     "TableWatermark",
     "TraversalStep",
+    "DEFAULT_SIGNAL_SPEC_TABLE",
+    "SignalReading",
+    "RipplePolicy",
+    "SignalSpec",
+    "RippleReceipt",
+    "InferredSignal",
+    "apply_squash",
+    "inverse_squash",
+    "decay_latent",
+    "evaluate_signal_channel",
     "AsyncPostGraph",
     "SQLAlchemyPostGraph",
     "RESERVED_SPACE_ALL",

@@ -305,10 +305,13 @@ class AsyncPostGraph(SharedLogic):
     @classmethod
     def _compile_where(cls, where, params):
         """Compile [(key, op, value)] triples into ' AND ...' SQL, appending
-        bound parameters to *params*. Keys are validated; values always bind.
+        bound parameters to *params*. Keys may be top-level strings, dot-paths
+        (e.g. ``'legal_hold.held'``), or path segment sequences
+        (e.g. ``('legal_hold', 'held')``). Keys are validated; values always bind.
 
-        Returns (sql, numeric_keys) -- the keys that were compared numerically,
-        so ORDER BY on the same key can pick the matching cast.
+        Returns (sql, numeric_keys) containing the normalized path tuples that
+        were compared numerically, so ORDER BY on the same path can pick the
+        matching cast.
         """
         sql = ""
         numeric_keys = set()
@@ -317,13 +320,14 @@ class AsyncPostGraph(SharedLogic):
                 key, op, value = item
             except (TypeError, ValueError):
                 raise ValueError(f"where entries are (key, op, value) triples; got {item!r}")
-            cls._validate_payload_key(key)
+            segments = cls._validate_payload_path(key, cls._validate_payload_key)
             if op not in cls._WHERE_OPS:
                 raise ValueError(f"Unknown where op {op!r}. Allowed: {cls._WHERE_OPS}")
-            accessor = f"t.payload->>'{key}'"
+            accessor = cls._payload_accessor_sql(segments, alias="t", numeric=False)
+            num_accessor = cls._payload_accessor_sql(segments, alias="t", numeric=True)
             if op == "is_null":
-                # ->> yields SQL NULL for an absent key AND for JSON null, so
-                # one predicate covers both -- which is what a scheduler's
+                # ->> / #>> yields SQL NULL for an absent key AND for JSON null,
+                # so one predicate covers both, which is what a scheduler's
                 # "not done yet" means.
                 sql += f" AND {accessor} IS NULL"
             elif op == "not_null":
@@ -334,8 +338,8 @@ class AsyncPostGraph(SharedLogic):
                 value = list(value)
                 if all(cls._where_value_is_numeric(v) for v in value):
                     params.append([float(v) for v in value])
-                    sql += f" AND ({accessor})::numeric = ANY(${len(params)}::numeric[])"
-                    numeric_keys.add(key)
+                    sql += f" AND {num_accessor} = ANY(${len(params)}::numeric[])"
+                    numeric_keys.add(segments)
                 else:
                     params.append(
                         [
@@ -352,8 +356,8 @@ class AsyncPostGraph(SharedLogic):
                     )
                 if cls._where_value_is_numeric(value):
                     params.append(value)
-                    sql += f" AND ({accessor})::numeric {op} ${len(params)}::numeric"
-                    numeric_keys.add(key)
+                    sql += f" AND {num_accessor} {op} ${len(params)}::numeric"
+                    numeric_keys.add(segments)
                 else:
                     params.append(
                         "true" if value is True else "false" if value is False else str(value)
@@ -2197,6 +2201,7 @@ class AsyncPostGraph(SharedLogic):
         space: Optional[str] = "default",
         replace: bool = False,
         *,
+        unset_keys: Optional[Sequence[str]] = None,
         expected_updated_at: Optional[datetime] = None,
     ) -> Vertex:
         """Upsert a vertex, merging the payload JSONB on conflict.
@@ -2205,14 +2210,19 @@ class AsyncPostGraph(SharedLogic):
         stored one, so keys already present and not mentioned here survive.
         That is the long-standing contract and callers depend on it: a caller
         writing a few semantic fields relies on flags written by other code
-        paths -- dormancy, archival, audit stamps -- not being erased
-        underneath it.
+        paths (dormancy, archival, audit stamps) not being erased underneath it.
 
-        The cost is that merging cannot express *removal*: writing a payload
-        without a key leaves the old key in place, so ``payload.pop(k)``
-        followed by a write silently does nothing. Pass ``replace=True`` to
-        overwrite the payload column outright, which is how a key is deleted.
-        With replace the supplied payload is the whole payload, so a
+        To atomically remove named top-level keys without replacing the full
+        document (preserving untouched sibling keys written by concurrent
+        writers), pass ``unset_keys=[...]`` with ``replace=False``. On conflict
+        PostgreSQL executes ``(table.payload - $unset::text[]) || EXCLUDED.payload``,
+        so keys listed in ``unset_keys`` are removed before merging ``payload``;
+        any key explicitly present in ``payload`` takes precedence on both
+        insert and conflict update. Combining ``replace=True`` with non-empty
+        ``unset_keys`` raises ``ValueError``.
+
+        Pass ``replace=True`` to overwrite the payload column outright. With
+        replace the supplied payload is the whole payload, so a
         read-modify-write caller must pass every key it intends to keep.
         """
         self._validate_identifier(table_name)
@@ -2226,14 +2236,18 @@ class AsyncPostGraph(SharedLogic):
                 "id is a row that does not exist yet, so there is no prior "
                 "updated_at for it to have moved from."
             )
+        unset_list = self._validate_unset_keys(
+            unset_keys, replace=replace, validate_payload_key=self._validate_payload_key
+        )
         payload_json = json.dumps(payload or {})
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in embedding)}]" if embedding else None
         eff_space = space or "default"
 
-        # Merge by default; replace only when the caller asks. Merging cannot
-        # express key removal, which is the whole reason `replace` exists.
-        payload_sql = "EXCLUDED.payload" if replace else f"{table_ref}.payload || EXCLUDED.payload"
+        # Merge by default; replace only when the caller asks.
+        base_payload_sql = (
+            "EXCLUDED.payload" if replace else f"{table_ref}.payload || EXCLUDED.payload"
+        )
 
         async def _op(conn):
             nonlocal vertex_id
@@ -2265,7 +2279,12 @@ class AsyncPostGraph(SharedLogic):
                     has_emb = await self._table_has_embedding(conn, table_name, realm)
 
                 if vec_str and has_emb:
-                    params = [realm, v_id_int, eff_space, payload_json, vec_str]
+                    params: list = [realm, v_id_int, eff_space, payload_json, vec_str]
+                    if unset_list is not None:
+                        params.append(unset_list)
+                        payload_sql = f"({table_ref}.payload - ${len(params)}::text[]) || EXCLUDED.payload"
+                    else:
+                        payload_sql = base_payload_sql
                     cas = ""
                     if expected_updated_at is not None:
                         params.append(expected_updated_at)
@@ -2283,6 +2302,11 @@ class AsyncPostGraph(SharedLogic):
                     row = await conn.fetchrow(query, *params)
                 else:
                     params = [realm, v_id_int, eff_space, payload_json]
+                    if unset_list is not None:
+                        params.append(unset_list)
+                        payload_sql = f"({table_ref}.payload - ${len(params)}::text[]) || EXCLUDED.payload"
+                    else:
+                        payload_sql = base_payload_sql
                     cas = ""
                     if expected_updated_at is not None:
                         params.append(expected_updated_at)
@@ -2368,6 +2392,7 @@ class AsyncPostGraph(SharedLogic):
         space: Optional[str] = None,
         replace: bool = False,
         *,
+        unset_keys: Optional[Sequence[str]] = None,
         expected_updated_at: Optional[datetime] = None,
     ) -> Optional[Vertex]:
         """Update an existing vertex. Emits a bare UPDATE and never an INSERT.
@@ -2430,22 +2455,35 @@ class AsyncPostGraph(SharedLogic):
             raise ReservedSpaceError(
                 f"'{RESERVED_SPACE_ALL}' is a reserved space name and cannot be used for a write. It is only valid as a query-time filter."
             )
+        unset_list = self._validate_unset_keys(
+            unset_keys, replace=replace, validate_payload_key=self._validate_payload_key
+        )
+        has_payload_merge = bool(payload)
         payload_json = json.dumps(payload or {})
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in embedding)}]" if embedding else None
 
         # Merge by default; replace only when the caller asks. Identical to
         # upsert_vertex's payload_sql, so a caller moving between the two
-        # gets the same row -- including the NULL propagation of `||`.
-        payload_sql = "$3::jsonb" if replace else "payload || $3::jsonb"
+        # gets the same row, including the NULL propagation of `||`.
+        base_payload_sql = "$3::jsonb" if replace else "payload || $3::jsonb"
 
         async def _op(conn):
             v_id_int = (
                 int(str(vertex_id).split("/")[-1]) if "/" in str(vertex_id) else int(vertex_id)
             )
 
+            if unset_list is None:
+                params: list = [realm, v_id_int, payload_json]
+                payload_sql = base_payload_sql
+            elif not has_payload_merge:
+                params = [realm, v_id_int, unset_list]
+                payload_sql = "payload - $3::text[]"
+            else:
+                params = [realm, v_id_int, payload_json, unset_list]
+                payload_sql = "(payload - $4::text[]) || $3::jsonb"
+
             set_clauses = [f"payload = {payload_sql}", "updated_at = clock_timestamp()"]
-            params: list = [realm, v_id_int, payload_json]
 
             # None means leave the space alone, unlike upsert_vertex.
             if space is not None:
@@ -3188,12 +3226,13 @@ class AsyncPostGraph(SharedLogic):
         space: Optional[str] = None,
         limit: Optional[int] = None,
         where: Optional[List[tuple]] = None,
-        order_by: Optional[str] = None,
+        order_by: Optional[Union[str, Sequence[str]]] = None,
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        order_by_numeric: bool = False,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
         after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
@@ -3210,8 +3249,14 @@ class AsyncPostGraph(SharedLogic):
         legal, and the comparison uses the payload GIN index.
 
         *eq_filters* adds B-tree-aligned scalar equality predicates
-        (``(payload->>'k') = $N`` / ``((payload->>'k')::numeric) = $N::numeric``)
-        matching expression indexes created by :meth:`create_payload_index`.
+        (``(payload->>'k') = $N`` / ``(payload #>> ARRAY['a', 'b']) = $N`` and
+        ``((...)::numeric) = $N::numeric``) matching expression indexes created
+        by :meth:`create_payload_index`.
+
+        *order_by* accepts a top-level key, dot-separated nested path
+        (``"lease.until"``), or path segment sequence (``("lease", "until")``).
+        Pass *order_by_numeric=True* to cast the ``ORDER BY`` expression to
+        ``::numeric`` even without a numeric ``where`` predicate or cursor.
 
         *after_cursor* / *before_cursor* perform keyset pagination using
         ``(sort_expr, id)`` tuple comparisons (or scalar ``id`` when ordering by
@@ -3229,8 +3274,9 @@ class AsyncPostGraph(SharedLogic):
         )
         space_mode, space_val = self._resolve_space_filter(space, spaces)
         table_ref = self._get_table_ref(table_name, realm)
+        order_by_path: Optional[Tuple[str, ...]] = None
         if order_by is not None:
-            self._validate_payload_key(order_by)
+            order_by_path = self._validate_payload_path(order_by, self._validate_payload_key)
         if order_by_column is not None:
             if order_by is not None:
                 raise PostGraphError(
@@ -3256,13 +3302,14 @@ class AsyncPostGraph(SharedLogic):
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
             cursor_sql, order_clause = self._compile_order_and_cursors_asyncpg(
-                order_by=order_by,
+                order_by=order_by_path,
                 order_by_column=order_by_column,
                 descending=descending,
                 numeric_keys=numeric_keys,
                 after_cursor=after_cursor,
                 before_cursor=before_cursor,
                 params=params,
+                order_by_numeric=order_by_numeric,
             )
             clauses += cursor_sql
             has_emb = (
@@ -3338,7 +3385,7 @@ class AsyncPostGraph(SharedLogic):
         where: Optional[List[tuple]] = None,
         *,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
     ) -> int:
         """COUNT(*) under the same predicates as :meth:`find_vertices`.
 
@@ -3385,7 +3432,7 @@ class AsyncPostGraph(SharedLogic):
         where: Optional[List[tuple]] = None,
         *,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
     ) -> int:
         """COUNT(*) over edges under the same predicates as :meth:`find_edges`."""
         self._validate_identifier(table_name)
@@ -3468,14 +3515,22 @@ class AsyncPostGraph(SharedLogic):
         self,
         table_name: str,
         realm: str,
-        key: Union[str, Sequence[str]],
+        key: Union[str, Sequence[Union[str, Sequence[str]]]],
         numeric: bool = False,
         *,
         unique: bool = False,
         scope_by_space: bool = True,
         index_name: Optional[str] = None,
     ) -> str:
-        """Index the ``(payload->>'key')`` expression; returns the index name.
+        """Index the ``(payload->>'key')`` or nested ``(payload #>> ARRAY[...])``
+        expression; returns the index name.
+
+        Dot-separated nested paths (for example ``"legal_hold.held"``) and
+        single-element sequences of path segments (``[("legal_hold", "held")]``)
+        compile to ``((payload #>> ARRAY['legal_hold', 'held']))`` (or with
+        ``::numeric`` when ``numeric=True``), matching nested ``where``,
+        ``eq_filters``, and ``order_by`` expressions. Single-segment keys keep
+        the exact historical ``((payload->>'key'))`` expression and name.
 
         Hot predicates -- a scheduler's ``due_at``, a queue's ``done_at`` --
         otherwise scan. Idempotent (``IF NOT EXISTS``) with a name derived
@@ -4361,15 +4416,18 @@ class AsyncPostGraph(SharedLogic):
         space: Optional[str] = "default",
         embedding: Optional[List[float]] = None,
         replace: bool = False,
+        *,
+        unset_keys: Optional[Sequence[str]] = None,
     ) -> Edge:
         """Upsert an edge, merging the payload JSONB on conflict.
 
         ``replace=False`` (the default) merges the supplied payload into the
-        stored one, so keys not mentioned here survive -- the long-standing
-        contract, which callers depend on to avoid erasing flags written by
-        other code paths. Merging cannot express removal, so pass
-        ``replace=True`` to overwrite the payload column outright and thereby
-        delete a key. With replace, the supplied payload is the whole payload.
+        stored one, so keys not mentioned here survive. Pass ``unset_keys=[...]``
+        with ``replace=False`` to atomically remove named top-level keys on
+        conflict before merging ``payload`` while preserving untouched sibling
+        keys; combining ``replace=True`` with non-empty ``unset_keys`` raises
+        ``ValueError``. Pass ``replace=True`` to overwrite the payload column
+        outright.
 
         ``embedding`` is stored when the edge table has a vector column, and
         replaces any previous embedding for the edge.
@@ -4379,14 +4437,18 @@ class AsyncPostGraph(SharedLogic):
             raise ReservedSpaceError(
                 f"'{RESERVED_SPACE_ALL}' is a reserved space name and cannot be used for creation. It is only valid as a query-time filter."
             )
+        unset_list = self._validate_unset_keys(
+            unset_keys, replace=replace, validate_payload_key=self._validate_payload_key
+        )
         payload_json = json.dumps(payload or {})
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in embedding)}]" if embedding else None
         eff_space = space or "default"
 
-        # Merge by default; replace only when the caller asks. Merging cannot
-        # express key removal, which is the whole reason `replace` exists.
-        payload_sql = "EXCLUDED.payload" if replace else f"{table_ref}.payload || EXCLUDED.payload"
+        # Merge by default; replace only when the caller asks.
+        base_payload_sql = (
+            "EXCLUDED.payload" if replace else f"{table_ref}.payload || EXCLUDED.payload"
+        )
 
         async def _op(conn):
             nonlocal edge_id
@@ -4434,6 +4496,21 @@ class AsyncPostGraph(SharedLogic):
                 has_emb = await self._table_has_embedding(conn, table_name, realm)
 
             if vec_str and has_emb:
+                args: list = [
+                    realm,
+                    e_id_int,
+                    eff_space,
+                    from_id_int,
+                    to_id_int,
+                    relation_type,
+                    payload_json,
+                    vec_str,
+                ]
+                if unset_list is not None:
+                    args.append(unset_list)
+                    payload_sql = f"({table_ref}.payload - ${len(args)}::text[]) || EXCLUDED.payload"
+                else:
+                    payload_sql = base_payload_sql
                 query = f"""
                 INSERT INTO {table_ref} (realm, id, space, from_id, to_id, relation_type, payload, embedding)
                 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::vector)
@@ -4447,7 +4524,13 @@ class AsyncPostGraph(SharedLogic):
                     updated_at = clock_timestamp()
                 RETURNING realm, id, space, fqid, from_id, to_id, relation_type, payload, created_at, updated_at, uuid::text AS uuid_text, embedding::text AS embedding_text
                 """
-                args = (
+            else:
+                if vec_str and not has_emb:
+                    logger.warning(
+                        f"Edge table '{table_name}' has no embedding column; the supplied embedding was not stored. "
+                        f"Recreate the table with create_edge_table(..., vector_dim=N)."
+                    )
+                args = [
                     realm,
                     e_id_int,
                     eff_space,
@@ -4455,14 +4538,12 @@ class AsyncPostGraph(SharedLogic):
                     to_id_int,
                     relation_type,
                     payload_json,
-                    vec_str,
-                )
-            else:
-                if vec_str and not has_emb:
-                    logger.warning(
-                        f"Edge table '{table_name}' has no embedding column; the supplied embedding was not stored. "
-                        f"Recreate the table with create_edge_table(..., vector_dim=N)."
-                    )
+                ]
+                if unset_list is not None:
+                    args.append(unset_list)
+                    payload_sql = f"({table_ref}.payload - ${len(args)}::text[]) || EXCLUDED.payload"
+                else:
+                    payload_sql = base_payload_sql
                 query = f"""
                 INSERT INTO {table_ref} (realm, id, space, from_id, to_id, relation_type, payload)
                 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
@@ -4475,15 +4556,6 @@ class AsyncPostGraph(SharedLogic):
                     updated_at = clock_timestamp()
                 RETURNING realm, id, space, fqid, from_id, to_id, relation_type, payload, created_at, updated_at, uuid::text AS uuid_text
                 """
-                args = (
-                    realm,
-                    e_id_int,
-                    eff_space,
-                    from_id_int,
-                    to_id_int,
-                    relation_type,
-                    payload_json,
-                )
 
             try:
                 row = await conn.fetchrow(query, *args)
@@ -5064,12 +5136,13 @@ class AsyncPostGraph(SharedLogic):
         relation_type: Optional[str] = None,
         limit: Optional[int] = None,
         where: Optional[List[tuple]] = None,
-        order_by: Optional[str] = None,
+        order_by: Optional[Union[str, Sequence[str]]] = None,
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        order_by_numeric: bool = False,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
         after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
@@ -5081,18 +5154,19 @@ class AsyncPostGraph(SharedLogic):
         """Find edges whose payload matches the given key-value filters.
 
         Matching is by JSONB containment; *eq_filters*, *where*, *order_by*,
-        *order_by_column*, *descending*, *after_cursor*, *before_cursor*,
-        *spaces*, *payload_fields*, *exclude_payload_fields*, and *raw_payload*
-        behave exactly as on :meth:`find_vertices`. Optional *relation_type*
-        further restricts results.
+        *order_by_numeric*, *order_by_column*, *descending*, *after_cursor*,
+        *before_cursor*, *spaces*, *payload_fields*, *exclude_payload_fields*,
+        and *raw_payload* behave exactly as on :meth:`find_vertices`. Optional
+        *relation_type* further restricts results.
         """
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
         space_mode, space_val = self._resolve_space_filter(space, spaces)
+        order_by_path: Optional[Tuple[str, ...]] = None
         if order_by is not None:
-            self._validate_payload_key(order_by)
+            order_by_path = self._validate_payload_path(order_by, self._validate_payload_key)
         if order_by_column is not None:
             if order_by is not None:
                 raise PostGraphError(
@@ -5122,13 +5196,14 @@ class AsyncPostGraph(SharedLogic):
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
             cursor_sql, order_clause = self._compile_order_and_cursors_asyncpg(
-                order_by=order_by,
+                order_by=order_by_path,
                 order_by_column=order_by_column,
                 descending=descending,
                 numeric_keys=numeric_keys,
                 after_cursor=after_cursor,
                 before_cursor=before_cursor,
                 params=params,
+                order_by_numeric=order_by_numeric,
             )
             clauses += cursor_sql
             has_emb = (

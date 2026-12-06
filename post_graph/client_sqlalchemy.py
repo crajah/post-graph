@@ -197,7 +197,9 @@ class SQLAlchemyPostGraph(SharedLogic):
     @classmethod
     def _compile_where(cls, where, params):
         """Named-parameter twin of the asyncpg client's builder: same triples,
-        same semantics, ':wN' binds instead of '$n'. Returns (sql, numeric_keys)."""
+        same semantics, ':wN' binds instead of '$n'. Supports top-level keys,
+        dot-paths (e.g. ``'legal_hold.held'``), and path segment sequences.
+        Returns (sql, numeric_keys)."""
         sql = ""
         numeric_keys = set()
         for n, item in enumerate(where or []):
@@ -205,10 +207,11 @@ class SQLAlchemyPostGraph(SharedLogic):
                 key, op, value = item
             except (TypeError, ValueError):
                 raise ValueError(f"where entries are (key, op, value) triples; got {item!r}")
-            cls._validate_payload_key(key)
+            segments = cls._validate_payload_path(key, cls._validate_payload_key)
             if op not in cls._WHERE_OPS:
                 raise ValueError(f"Unknown where op {op!r}. Allowed: {cls._WHERE_OPS}")
-            accessor = f"t.payload->>'{key}'"
+            accessor = cls._payload_accessor_sql(segments, alias="t", numeric=False)
+            num_accessor = cls._payload_accessor_sql(segments, alias="t", numeric=True)
             if op == "is_null":
                 sql += f" AND {accessor} IS NULL"
             elif op == "not_null":
@@ -232,8 +235,8 @@ class SQLAlchemyPostGraph(SharedLogic):
                     )
                     names.append(f"CAST(:{pname} AS numeric)" if numeric else f":{pname}")
                 if numeric:
-                    sql += f" AND ({accessor})::numeric IN ({', '.join(names)})"
-                    numeric_keys.add(key)
+                    sql += f" AND {num_accessor} IN ({', '.join(names)})"
+                    numeric_keys.add(segments)
                 else:
                     sql += f" AND {accessor} IN ({', '.join(names)})"
             else:
@@ -245,8 +248,8 @@ class SQLAlchemyPostGraph(SharedLogic):
                 pname = f"w{n}"
                 if cls._where_value_is_numeric(value):
                     params[pname] = value
-                    sql += f" AND ({accessor})::numeric {op} CAST(:{pname} AS numeric)"
-                    numeric_keys.add(key)
+                    sql += f" AND {num_accessor} {op} CAST(:{pname} AS numeric)"
+                    numeric_keys.add(segments)
                 else:
                     params[pname] = (
                         "true" if value is True else "false" if value is False else str(value)
@@ -2071,16 +2074,19 @@ class SQLAlchemyPostGraph(SharedLogic):
         space: Optional[str] = "default",
         replace: bool = False,
         *,
+        unset_keys: Optional[Sequence[str]] = None,
         expected_updated_at: Optional[datetime] = None,
     ) -> Vertex:
         """Upsert a vertex, merging the payload JSONB on conflict.
 
         ``replace=False`` (the default) merges the supplied payload into the
-        stored one, so keys not mentioned here survive -- the long-standing
-        contract, which callers depend on to avoid erasing flags written by
-        other code paths. Merging cannot express removal, so pass
-        ``replace=True`` to overwrite the payload column outright and thereby
-        delete a key. With replace, the supplied payload is the whole payload.
+        stored one, so keys not mentioned here survive. Pass ``unset_keys=[...]``
+        with ``replace=False`` to atomically remove named top-level keys before
+        merging ``payload`` while preserving untouched sibling keys; any key
+        explicitly provided in ``payload`` takes precedence on both insert and
+        conflict update. Combining ``replace=True`` with non-empty
+        ``unset_keys`` raises ``ValueError``. Pass ``replace=True`` to overwrite
+        the payload column outright.
         """
         self._validate_identifier(table_name)
         if space == RESERVED_SPACE_ALL:
@@ -2093,14 +2099,21 @@ class SQLAlchemyPostGraph(SharedLogic):
                 "id is a row that does not exist yet, so there is no prior "
                 "updated_at for it to have moved from."
             )
+        unset_list = self._validate_unset_keys(
+            unset_keys, replace=replace, validate_payload_key=self._validate_payload_key
+        )
         payload_json = json.dumps(payload or {})
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in embedding)}]" if embedding else None
         eff_space = space or "default"
 
-        # Merge by default; replace only when the caller asks. Merging cannot
-        # express key removal, which is the whole reason `replace` exists.
-        payload_sql = "EXCLUDED.payload" if replace else f"{table_ref}.payload || EXCLUDED.payload"
+        # Merge by default; replace only when the caller asks.
+        if unset_list is not None:
+            payload_sql = f"({table_ref}.payload - CAST(:_unset_keys AS text[])) || EXCLUDED.payload"
+        elif replace:
+            payload_sql = "EXCLUDED.payload"
+        else:
+            payload_sql = f"{table_ref}.payload || EXCLUDED.payload"
 
         async def _op(conn):
             nonlocal vertex_id
@@ -2161,6 +2174,8 @@ class SQLAlchemyPostGraph(SharedLogic):
                         "payload": payload_json,
                     }
 
+                if unset_list is not None:
+                    kwargs["_unset_keys"] = unset_list
                 if expected_updated_at is not None:
                     kwargs["_cas_ts"] = expected_updated_at
 
@@ -2233,14 +2248,16 @@ class SQLAlchemyPostGraph(SharedLogic):
         space: Optional[str] = None,
         replace: bool = False,
         *,
+        unset_keys: Optional[Sequence[str]] = None,
         expected_updated_at: Optional[datetime] = None,
     ) -> Optional[Vertex]:
         """Update an existing vertex. Emits a bare UPDATE and never an INSERT.
 
         The SQLAlchemy counterpart of the asyncpg method; see that docstring
         for why ``upsert_vertex`` cannot be used by a role that holds only
-        ``UPDATE``, why ``space=None`` leaves the space alone here, and for
-        the two grants an *audited* table additionally needs.
+        ``UPDATE``, why ``space=None`` leaves the space alone here, how
+        ``unset_keys`` removes top-level keys atomically without ``replace=True``,
+        and for the two grants an *audited* table additionally needs.
 
         Returns the updated :class:`Vertex`, or ``None`` when no row matches
         ``(realm, vertex_id)``. It never creates the row.
@@ -2250,13 +2267,22 @@ class SQLAlchemyPostGraph(SharedLogic):
             raise ReservedSpaceError(
                 f"'{RESERVED_SPACE_ALL}' is a reserved space name and cannot be used for a write. It is only valid as a query-time filter."
             )
+        unset_list = self._validate_unset_keys(
+            unset_keys, replace=replace, validate_payload_key=self._validate_payload_key
+        )
+        has_payload_merge = bool(payload)
         payload_json = json.dumps(payload or {})
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in embedding)}]" if embedding else None
 
         # Identical to upsert_vertex's payload_sql, so a caller moving
-        # between the two gets the same row -- including `||`'s NULL.
-        payload_sql = "CAST(:payload AS JSONB)" if replace else "payload || CAST(:payload AS JSONB)"
+        # between the two gets the same row, including `||`'s NULL propagation.
+        if unset_list is None:
+            payload_sql = "CAST(:payload AS JSONB)" if replace else "payload || CAST(:payload AS JSONB)"
+        elif not has_payload_merge:
+            payload_sql = "payload - CAST(:_unset_keys AS text[])"
+        else:
+            payload_sql = "(payload - CAST(:_unset_keys AS text[])) || CAST(:payload AS JSONB)"
 
         async def _op(conn):
             v_id_int = (
@@ -2264,7 +2290,11 @@ class SQLAlchemyPostGraph(SharedLogic):
             )
 
             set_parts = [f"payload = {payload_sql}", "updated_at = clock_timestamp()"]
-            kwargs: Dict[str, Any] = {"realm": realm, "id": v_id_int, "payload": payload_json}
+            kwargs: Dict[str, Any] = {"realm": realm, "id": v_id_int}
+            if unset_list is None or has_payload_merge:
+                kwargs["payload"] = payload_json
+            if unset_list is not None:
+                kwargs["_unset_keys"] = unset_list
 
             # None means leave the space alone, unlike upsert_vertex.
             if space is not None:
@@ -2982,12 +3012,13 @@ class SQLAlchemyPostGraph(SharedLogic):
         space: Optional[str] = None,
         limit: Optional[int] = None,
         where: Optional[List[tuple]] = None,
-        order_by: Optional[str] = None,
+        order_by: Optional[Union[str, Sequence[str]]] = None,
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        order_by_numeric: bool = False,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
         after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
@@ -2999,8 +3030,8 @@ class SQLAlchemyPostGraph(SharedLogic):
         """Find vertices whose payload matches the given key-value filters.
 
         Behaves identically to :meth:`AsyncPostGraph.find_vertices`, including
-        *eq_filters*, *after_cursor*, *before_cursor*, *spaces*,
-        *payload_fields*, *exclude_payload_fields*, and *raw_payload*.
+        *order_by_numeric*, *eq_filters*, *after_cursor*, *before_cursor*,
+        *spaces*, *payload_fields*, *exclude_payload_fields*, and *raw_payload*.
         """
         self._validate_identifier(table_name)
         inc_fields, exc_fields = self._validate_payload_projection(
@@ -3008,8 +3039,9 @@ class SQLAlchemyPostGraph(SharedLogic):
         )
         space_mode, space_val = self._resolve_space_filter(space, spaces)
         table_ref = self._get_table_ref(table_name, realm)
+        order_by_path: Optional[Tuple[str, ...]] = None
         if order_by is not None:
-            self._validate_payload_key(order_by)
+            order_by_path = self._validate_payload_path(order_by, self._validate_payload_key)
         if order_by_column is not None:
             if order_by is not None:
                 raise PostGraphError(
@@ -3036,13 +3068,14 @@ class SQLAlchemyPostGraph(SharedLogic):
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
             cursor_sql, order_clause = self._compile_order_and_cursors_sa(
-                order_by=order_by,
+                order_by=order_by_path,
                 order_by_column=order_by_column,
                 descending=descending,
                 numeric_keys=numeric_keys,
                 after_cursor=after_cursor,
                 before_cursor=before_cursor,
                 params=params,
+                order_by_numeric=order_by_numeric,
             )
             clauses += cursor_sql
             has_emb = (
@@ -3510,7 +3543,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         where: Optional[List[tuple]] = None,
         *,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
     ) -> int:
         """COUNT(*) under the same predicates as :meth:`find_vertices`;
         transfers the number, not the rows."""
@@ -3557,7 +3590,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         where: Optional[List[tuple]] = None,
         *,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
     ) -> int:
         """COUNT(*) over edges under the same predicates as :meth:`find_edges`."""
         self._validate_identifier(table_name)
@@ -3640,14 +3673,22 @@ class SQLAlchemyPostGraph(SharedLogic):
         self,
         table_name: str,
         realm: str,
-        key: Union[str, Sequence[str]],
+        key: Union[str, Sequence[Union[str, Sequence[str]]]],
         numeric: bool = False,
         *,
         unique: bool = False,
         scope_by_space: bool = True,
         index_name: Optional[str] = None,
     ) -> str:
-        """Index the ``(payload->>'key')`` expression; returns the index name.
+        """Index the ``(payload->>'key')`` or nested ``(payload #>> ARRAY[...])``
+        expression; returns the index name.
+
+        Dot-separated nested paths (for example ``"legal_hold.held"``) and
+        single-element sequences of path segments (``[("legal_hold", "held")]``)
+        compile to ``((payload #>> ARRAY['legal_hold', 'held']))`` (or with
+        ``::numeric`` when ``numeric=True``), matching nested ``where``,
+        ``eq_filters``, and ``order_by`` expressions. Single-segment keys keep
+        the exact historical ``((payload->>'key'))`` expression and name.
 
         Idempotent, deterministically named from table and key; with
         ``numeric=True`` the expression carries the cast the numeric
@@ -4120,15 +4161,18 @@ class SQLAlchemyPostGraph(SharedLogic):
         space: Optional[str] = "default",
         embedding: Optional[List[float]] = None,
         replace: bool = False,
+        *,
+        unset_keys: Optional[Sequence[str]] = None,
     ) -> Edge:
         """Upsert an edge, merging the payload JSONB on conflict.
 
         ``replace=False`` (the default) merges the supplied payload into the
-        stored one, so keys not mentioned here survive -- the long-standing
-        contract, which callers depend on to avoid erasing flags written by
-        other code paths. Merging cannot express removal, so pass
-        ``replace=True`` to overwrite the payload column outright and thereby
-        delete a key. With replace, the supplied payload is the whole payload.
+        stored one, so keys not mentioned here survive. Pass ``unset_keys=[...]``
+        with ``replace=False`` to atomically remove named top-level keys on
+        conflict before merging ``payload`` while preserving untouched sibling
+        keys; combining ``replace=True`` with non-empty ``unset_keys`` raises
+        ``ValueError``. Pass ``replace=True`` to overwrite the payload column
+        outright.
 
         ``embedding`` is stored when the edge table has a vector column, and
         replaces any previous embedding for the edge.
@@ -4138,14 +4182,21 @@ class SQLAlchemyPostGraph(SharedLogic):
             raise ReservedSpaceError(
                 f"'{RESERVED_SPACE_ALL}' is a reserved space name and cannot be used for creation. It is only valid as a query-time filter."
             )
+        unset_list = self._validate_unset_keys(
+            unset_keys, replace=replace, validate_payload_key=self._validate_payload_key
+        )
         payload_json = json.dumps(payload or {})
         table_ref = self._get_table_ref(table_name, realm)
         vec_str = f"[{','.join(str(x) for x in embedding)}]" if embedding else None
         eff_space = space or "default"
 
-        # Merge by default; replace only when the caller asks. Merging cannot
-        # express key removal, which is the whole reason `replace` exists.
-        payload_sql = "EXCLUDED.payload" if replace else f"{table_ref}.payload || EXCLUDED.payload"
+        # Merge by default; replace only when the caller asks.
+        if unset_list is not None:
+            payload_sql = f"({table_ref}.payload - CAST(:_unset_keys AS text[])) || EXCLUDED.payload"
+        elif replace:
+            payload_sql = "EXCLUDED.payload"
+        else:
+            payload_sql = f"{table_ref}.payload || EXCLUDED.payload"
 
         async def _op(conn):
             nonlocal edge_id
@@ -4243,6 +4294,9 @@ class SQLAlchemyPostGraph(SharedLogic):
                     "relation_type": relation_type,
                     "payload": payload_json,
                 }
+
+            if unset_list is not None:
+                kwargs["_unset_keys"] = unset_list
 
             try:
                 row = await self._fetchrow(conn, query, **kwargs)
@@ -4833,12 +4887,13 @@ class SQLAlchemyPostGraph(SharedLogic):
         relation_type: Optional[str] = None,
         limit: Optional[int] = None,
         where: Optional[List[tuple]] = None,
-        order_by: Optional[str] = None,
+        order_by: Optional[Union[str, Sequence[str]]] = None,
         order_by_column: Optional[str] = None,
         descending: bool = False,
         *,
+        order_by_numeric: bool = False,
         spaces: Optional[Sequence[str]] = None,
-        eq_filters: Optional[Dict[str, Any]] = None,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]] = None,
         after_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         before_cursor: Optional[Union[Tuple[Any, Union[int, str]], int, str]] = None,
         payload_fields: Optional[Sequence[str]] = None,
@@ -4856,8 +4911,9 @@ class SQLAlchemyPostGraph(SharedLogic):
             payload_fields, exclude_payload_fields, validate_payload_key=self._validate_payload_key
         )
         space_mode, space_val = self._resolve_space_filter(space, spaces)
+        order_by_path: Optional[Tuple[str, ...]] = None
         if order_by is not None:
-            self._validate_payload_key(order_by)
+            order_by_path = self._validate_payload_path(order_by, self._validate_payload_key)
         if order_by_column is not None:
             if order_by is not None:
                 raise PostGraphError(
@@ -4888,13 +4944,14 @@ class SQLAlchemyPostGraph(SharedLogic):
             where_sql, numeric_keys = self._compile_where(where, params)
             clauses += where_sql
             cursor_sql, order_clause = self._compile_order_and_cursors_sa(
-                order_by=order_by,
+                order_by=order_by_path,
                 order_by_column=order_by_column,
                 descending=descending,
                 numeric_keys=numeric_keys,
                 after_cursor=after_cursor,
                 before_cursor=before_cursor,
                 params=params,
+                order_by_numeric=order_by_numeric,
             )
             clauses += cursor_sql
             has_emb = (

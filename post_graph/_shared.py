@@ -204,11 +204,78 @@ class SharedLogic(SignalsMixin):
 
     # ---------------------------------------------------------- index planning
 
+    @staticmethod
+    def _payload_accessor_sql(
+        segments: Tuple[str, ...],
+        *,
+        alias: Optional[str] = "t",
+        numeric: bool = False,
+        for_index: bool = False,
+        wrap_single_text: bool = False,
+    ) -> str:
+        """Build the PostgreSQL JSONB extraction SQL expression for *segments*.
+
+        Single-segment keys emit the exact historical ``->>`` expression so all
+        existing indexes and query plans remain 100% unchanged. Multi-segment
+        paths emit ``#>> ARRAY[...]`` identically across ``create_payload_index``,
+        ``where``, ``eq_filters``, and ``order_by`` so PostgreSQL's planner
+        matches nested B-tree expression indexes automatically.
+        """
+        prefix = f"{alias}." if alias else ""
+        if len(segments) == 1:
+            raw = f"{prefix}payload->>'{segments[0]}'"
+            if for_index:
+                return f"((({raw}))::numeric)" if numeric else f"(({raw}))"
+            if numeric:
+                return f"({raw})::numeric"
+            return f"({raw})" if wrap_single_text else raw
+        arr = ", ".join(f"'{s}'" for s in segments)
+        raw = f"{prefix}payload #>> ARRAY[{arr}]"
+        if for_index:
+            return f"((({raw}))::numeric)" if numeric else f"(({raw}))"
+        if numeric:
+            return f"(({raw})::numeric)"
+        return f"({raw})"
+
+    @staticmethod
+    def _validate_unset_keys(
+        unset_keys: Optional[Sequence[str]],
+        *,
+        replace: bool,
+        validate_payload_key,
+    ) -> Optional[List[str]]:
+        """Validate ``unset_keys`` for ``update_vertex`` / ``upsert_vertex`` / ``upsert_edge``.
+
+        Returns a deduplicated list of validated top-level keys, or ``None``
+        when no keys are to be removed.
+        """
+        if unset_keys is None:
+            return None
+        if isinstance(unset_keys, (str, bytes)):
+            raise ValueError(
+                "unset_keys must be a sequence of payload key names, not a bare string."
+            )
+        keys: List[str] = []
+        seen: Set[str] = set()
+        for k in unset_keys:
+            validate_payload_key(k)
+            if k not in seen:
+                seen.add(k)
+                keys.append(k)
+        if not keys:
+            return None
+        if replace:
+            raise ValueError(
+                "Cannot combine replace=True with non-empty unset_keys: "
+                "replace=True already replaces the entire payload document."
+            )
+        return keys
+
     @classmethod
     def _plan_payload_index(
         cls,
         table_name: str,
-        keys: Sequence[str],
+        keys: Sequence[Union[str, Tuple[str, ...]]],
         *,
         numeric: bool,
         unique: bool,
@@ -222,11 +289,19 @@ class SharedLogic(SignalsMixin):
         earlier releases built, so an existing caller does not create a second
         index alongside the one it already has.
         """
-        accessor = [f"(((payload->>'{k}'))::numeric)" if numeric
-                    else f"((payload->>'{k}'))" for k in keys]
+        norm_paths: List[Tuple[str, ...]] = [
+            tuple(k.split(".")) if isinstance(k, str) else tuple(k) for k in keys
+        ]
+        accessor = [
+            cls._payload_accessor_sql(p, alias=None, numeric=numeric, for_index=True)
+            for p in norm_paths
+        ]
 
-        if len(keys) == 1 and not unique and index_name is None:
-            safe = re.sub(r"[^a-z0-9_]", "_", keys[0].lower())
+        def _safe_path(path: Tuple[str, ...]) -> str:
+            return re.sub(r"[^a-z0-9_]", "_", "_".join(path).lower())
+
+        if len(norm_paths) == 1 and not unique and index_name is None:
+            safe = _safe_path(norm_paths[0])
             derived = (f"idx_{table_name}_payload_{safe}"
                        + ("_num" if numeric else ""))
             columns = list(accessor)
@@ -236,7 +311,7 @@ class SharedLogic(SignalsMixin):
             derived = "_".join(
                 [("uq" if unique else "idx"), table_name]
                 + (["space"] if scope_by_space else [])
-                + [re.sub(r"[^a-z0-9_]", "_", k.lower()) for k in keys]
+                + [_safe_path(p) for p in norm_paths]
                 + (["num"] if numeric else []))
 
         if index_name is not None:
@@ -246,21 +321,34 @@ class SharedLogic(SignalsMixin):
         return cls._bounded_index_name(derived), columns
 
     @classmethod
-    def _payload_index_keys(cls, key: Union[str, Sequence[str]], *,
-                            numeric: bool, validate_payload_key) -> List[str]:
-        keys = [key] if isinstance(key, str) else list(key)
-        if not keys:
+    def _payload_index_keys(
+        cls,
+        key: Union[str, Sequence[Union[str, Sequence[str]]]],
+        *,
+        numeric: bool,
+        validate_payload_key,
+    ) -> List[Tuple[str, ...]]:
+        if isinstance(key, str):
+            raw_keys: List[Any] = [key]
+        elif isinstance(key, (bytes, bytearray)):
+            validate_payload_key(key)
+            raw_keys = []
+        else:
+            raw_keys = list(key)
+        if not raw_keys:
             raise ValueError(
                 "create_payload_index needs at least one payload key.")
-        for k in keys:
-            validate_payload_key(k)
-        if numeric and len(keys) > 1:
+        paths = [
+            cls._validate_payload_path(k, validate_payload_key)
+            for k in raw_keys
+        ]
+        if numeric and len(paths) > 1:
             raise ValueError(
                 "numeric=True applies to every key, which is rarely what a "
                 "composite index wants. Build it with one key, or create the "
                 "index directly if a mixed composite is really intended."
             )
-        return keys
+        return paths
 
     # ---------------------------------------------- column cache & projection
 
@@ -505,17 +593,39 @@ class SharedLogic(SignalsMixin):
     def _validate_payload_path(
         path: Any, validate_payload_key
     ) -> Tuple[str, ...]:
-        """Validate a top-level key or dot-separated nested path (e.g. ``'identity.seat'``)."""
-        if not isinstance(path, str) or not path:
-            validate_payload_key(path)
-        segments = path.split(".")
-        if any(not seg for seg in segments):
-            raise ValueError(
-                f"Invalid payload key: {path!r}. Dot-paths must not start, end, or contain consecutive dots."
-            )
-        for seg in segments:
-            validate_payload_key(seg)
-        return tuple(segments)
+        """Validate a top-level key, dot-separated nested path, or segment sequence.
+
+        Accepts single keys (``'seq'``), dot-paths (``'identity.seat'``), and
+        non-empty tuple/list segment sequences (``('identity', 'seat')``).
+        """
+        if isinstance(path, str):
+            if not path:
+                validate_payload_key(path)
+            segments = path.split(".")
+            if any(not seg for seg in segments):
+                raise ValueError(
+                    f"Invalid payload key: {path!r}. Dot-paths must not start, end, or contain consecutive dots."
+                )
+            for seg in segments:
+                validate_payload_key(seg)
+            return tuple(segments)
+        if isinstance(path, (tuple, list)):
+            if not path:
+                raise ValueError(
+                    f"Invalid payload path: {path!r}. Path must not be empty."
+                )
+            out: List[str] = []
+            for seg in path:
+                if not isinstance(seg, str) or not seg or "." in seg:
+                    raise ValueError(
+                        f"Invalid payload path segment: {seg!r} in {path!r}. "
+                        f"Each segment must be a non-empty key without dots."
+                    )
+                validate_payload_key(seg)
+                out.append(seg)
+            return tuple(out)
+        validate_payload_key(path)
+        return (path,)
 
     @classmethod
     def _validate_payload_projection(
@@ -767,9 +877,10 @@ class SharedLogic(SignalsMixin):
 
     # ---------------------------------------------- eq_filters (B-tree align)
 
-    @staticmethod
+    @classmethod
     def _compile_eq_filters_asyncpg(
-        eq_filters: Optional[Dict[str, Any]],
+        cls,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]],
         params: list,
         *,
         validate_payload_key,
@@ -777,39 +888,56 @@ class SharedLogic(SignalsMixin):
         """Compile ``eq_filters`` to B-tree-index-aligned equality predicates.
 
         Aligns directly with ``create_payload_index`` expressions:
-        ``(t.payload->>'k') = $N`` for strings/booleans and
-        ``((t.payload->>'k')::numeric) = $N::numeric`` for numbers.
+        ``(t.payload->>'k') = $N`` / ``(t.payload #>> ARRAY['a', 'b']) = $N``
+        for strings/booleans and ``((...)::numeric) = $N::numeric`` for numbers.
         """
         if not eq_filters:
             return ""
         sql = ""
         for k, v in eq_filters.items():
-            validate_payload_key(k)
+            segments = cls._validate_payload_path(k, validate_payload_key)
             if v is None:
                 raise ValueError(
                     f"eq_filters[{k!r}] is None. Pass JSON_NULL to match explicit "
                     f"JSON null or ABSENT to match a missing key."
                 )
             if v is JSON_NULL:
-                params.append(json.dumps({k: None}))
+                nested: Any = None
+                for seg in reversed(segments):
+                    nested = {seg: nested}
+                params.append(json.dumps(nested))
                 sql += f" AND t.payload @> ${len(params)}::jsonb"
             elif v is ABSENT:
-                params.append(k)
-                sql += f" AND NOT jsonb_exists(t.payload, ${len(params)})"
+                if len(segments) == 1:
+                    params.append(segments[0])
+                    sql += f" AND NOT jsonb_exists(t.payload, ${len(params)})"
+                else:
+                    arr = ", ".join(f"'{s}'" for s in segments)
+                    sql += f" AND (t.payload #> ARRAY[{arr}]) IS NULL"
             elif isinstance(v, bool):
+                acc = cls._payload_accessor_sql(
+                    segments, alias="t", numeric=False, wrap_single_text=True
+                )
                 params.append("true" if v else "false")
-                sql += f" AND (t.payload->>'{k}') = ${len(params)}"
+                sql += f" AND {acc} = ${len(params)}"
             elif isinstance(v, (int, float)):
+                acc = cls._payload_accessor_sql(segments, alias="t", numeric=True)
+                if len(segments) == 1:
+                    acc = f"({acc})"
                 params.append(v)
-                sql += f" AND ((t.payload->>'{k}')::numeric) = ${len(params)}::numeric"
+                sql += f" AND {acc} = ${len(params)}::numeric"
             else:
+                acc = cls._payload_accessor_sql(
+                    segments, alias="t", numeric=False, wrap_single_text=True
+                )
                 params.append(str(v))
-                sql += f" AND (t.payload->>'{k}') = ${len(params)}"
+                sql += f" AND {acc} = ${len(params)}"
         return sql
 
-    @staticmethod
+    @classmethod
     def _compile_eq_filters_sa(
-        eq_filters: Optional[Dict[str, Any]],
+        cls,
+        eq_filters: Optional[Dict[Union[str, Tuple[str, ...]], Any]],
         params: dict,
         *,
         validate_payload_key,
@@ -820,7 +948,7 @@ class SharedLogic(SignalsMixin):
             return ""
         sql = ""
         for i, (k, v) in enumerate(eq_filters.items()):
-            validate_payload_key(k)
+            segments = cls._validate_payload_path(k, validate_payload_key)
             pname = f"{prefix}_{i}"
             if v is None:
                 raise ValueError(
@@ -828,20 +956,36 @@ class SharedLogic(SignalsMixin):
                     f"JSON null or ABSENT to match a missing key."
                 )
             if v is JSON_NULL:
-                params[pname] = json.dumps({k: None})
+                nested: Any = None
+                for seg in reversed(segments):
+                    nested = {seg: nested}
+                params[pname] = json.dumps(nested)
                 sql += f" AND t.payload @> CAST(:{pname} AS jsonb)"
             elif v is ABSENT:
-                params[pname] = k
-                sql += f" AND NOT jsonb_exists(t.payload, :{pname})"
+                if len(segments) == 1:
+                    params[pname] = segments[0]
+                    sql += f" AND NOT jsonb_exists(t.payload, :{pname})"
+                else:
+                    arr = ", ".join(f"'{s}'" for s in segments)
+                    sql += f" AND (t.payload #> ARRAY[{arr}]) IS NULL"
             elif isinstance(v, bool):
+                acc = cls._payload_accessor_sql(
+                    segments, alias="t", numeric=False, wrap_single_text=True
+                )
                 params[pname] = "true" if v else "false"
-                sql += f" AND (t.payload->>'{k}') = :{pname}"
+                sql += f" AND {acc} = :{pname}"
             elif isinstance(v, (int, float)):
+                acc = cls._payload_accessor_sql(segments, alias="t", numeric=True)
+                if len(segments) == 1:
+                    acc = f"({acc})"
                 params[pname] = v
-                sql += f" AND ((t.payload->>'{k}')::numeric) = CAST(:{pname} AS numeric)"
+                sql += f" AND {acc} = CAST(:{pname} AS numeric)"
             else:
+                acc = cls._payload_accessor_sql(
+                    segments, alias="t", numeric=False, wrap_single_text=True
+                )
                 params[pname] = str(v)
-                sql += f" AND (t.payload->>'{k}') = :{pname}"
+                sql += f" AND {acc} = :{pname}"
         return sql
 
     # ------------------------------------------------ keyset cursor pagination
@@ -886,13 +1030,14 @@ class SharedLogic(SignalsMixin):
     def _compile_order_and_cursors_asyncpg(
         cls,
         *,
-        order_by: Optional[str],
+        order_by: Optional[Union[str, Sequence[str]]],
         order_by_column: Optional[str],
         descending: bool,
-        numeric_keys: Set[str],
+        numeric_keys: Set[Any],
         after_cursor: Any,
         before_cursor: Any,
         params: list,
+        order_by_numeric: bool = False,
     ) -> Tuple[str, str]:
         """Return ``(cursor_where_sql, order_clause)`` for ``find_vertices`` / ``find_edges``."""
         direction = "DESC" if descending else "ASC"
@@ -952,21 +1097,35 @@ class SharedLogic(SignalsMixin):
                 cursor_sql += f" AND ({sort_expr}, t.id) {op} ({val_param}, {id_param})"
             return cursor_sql, order_clause
 
-        # order_by (payload key)
+        # order_by (payload key or nested path)
+        order_by_path: Tuple[str, ...] = (
+            tuple(order_by.split(".")) if isinstance(order_by, str) else tuple(order_by)
+        )
         after_num = cls._is_numeric_scalar(parsed_after[0]) if parsed_after else None
         before_num = cls._is_numeric_scalar(parsed_before[0]) if parsed_before else None
         if after_num is not None and before_num is not None and after_num != before_num:
             raise ValueError(
                 "after_cursor and before_cursor must have compatible sort value types."
             )
+        if order_by_numeric:
+            if parsed_after is not None and not after_num:
+                raise ValueError(
+                    f"after_cursor sort value must be numeric when order_by_numeric=True; "
+                    f"got {parsed_after[0]!r}"
+                )
+            if parsed_before is not None and not before_num:
+                raise ValueError(
+                    f"before_cursor sort value must be numeric when order_by_numeric=True; "
+                    f"got {parsed_before[0]!r}"
+                )
         is_numeric = (
-            (order_by in numeric_keys)
+            bool(order_by_numeric)
+            or (order_by_path in numeric_keys)
+            or (".".join(order_by_path) in numeric_keys)
             or bool(after_num)
             or bool(before_num)
         )
-        acc = f"t.payload->>'{order_by}'"
-        if is_numeric:
-            acc = f"({acc})::numeric"
+        acc = cls._payload_accessor_sql(order_by_path, alias="t", numeric=is_numeric)
         order_clause = f"ORDER BY {acc} {direction}, t.id {direction}"
         for kind, parsed in (("after", parsed_after), ("before", parsed_before)):
             if parsed is None:
@@ -994,13 +1153,14 @@ class SharedLogic(SignalsMixin):
     def _compile_order_and_cursors_sa(
         cls,
         *,
-        order_by: Optional[str],
+        order_by: Optional[Union[str, Sequence[str]]],
         order_by_column: Optional[str],
         descending: bool,
-        numeric_keys: Set[str],
+        numeric_keys: Set[Any],
         after_cursor: Any,
         before_cursor: Any,
         params: dict,
+        order_by_numeric: bool = False,
     ) -> Tuple[str, str]:
         """SQLAlchemy named-parameter twin of ``_compile_order_and_cursors_asyncpg``."""
         direction = "DESC" if descending else "ASC"
@@ -1062,21 +1222,35 @@ class SharedLogic(SignalsMixin):
                 cursor_sql += f" AND ({sort_expr}, t.id) {op} ({val_param}, CAST(:{ip} AS bigint))"
             return cursor_sql, order_clause
 
-        # order_by (payload key)
+        # order_by (payload key or nested path)
+        order_by_path: Tuple[str, ...] = (
+            tuple(order_by.split(".")) if isinstance(order_by, str) else tuple(order_by)
+        )
         after_num = cls._is_numeric_scalar(parsed_after[0]) if parsed_after else None
         before_num = cls._is_numeric_scalar(parsed_before[0]) if parsed_before else None
         if after_num is not None and before_num is not None and after_num != before_num:
             raise ValueError(
                 "after_cursor and before_cursor must have compatible sort value types."
             )
+        if order_by_numeric:
+            if parsed_after is not None and not after_num:
+                raise ValueError(
+                    f"after_cursor sort value must be numeric when order_by_numeric=True; "
+                    f"got {parsed_after[0]!r}"
+                )
+            if parsed_before is not None and not before_num:
+                raise ValueError(
+                    f"before_cursor sort value must be numeric when order_by_numeric=True; "
+                    f"got {parsed_before[0]!r}"
+                )
         is_numeric = (
-            (order_by in numeric_keys)
+            bool(order_by_numeric)
+            or (order_by_path in numeric_keys)
+            or (".".join(order_by_path) in numeric_keys)
             or bool(after_num)
             or bool(before_num)
         )
-        acc = f"t.payload->>'{order_by}'"
-        if is_numeric:
-            acc = f"({acc})::numeric"
+        acc = cls._payload_accessor_sql(order_by_path, alias="t", numeric=is_numeric)
         order_clause = f"ORDER BY {acc} {direction}, t.id {direction}"
         for kind, parsed in (("after", parsed_after), ("before", parsed_before)):
             if parsed is None:

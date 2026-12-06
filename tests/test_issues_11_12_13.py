@@ -121,8 +121,11 @@ class TestIssue11OrderByNumeric:
             vt, realm=realm, where=[("seq", "!=", -5), ("seq", "!=", 0)], order_by="seq"
         )
         # Note: where used numeric ints, so test text sort with NO where at all.
+        # Filter to positive values for the lexicographic check because glibc
+        # en_US.utf8 ignores '-' in primary collation weight while C collation
+        # orders '-' before '0'.
         no_where_text = await any_client.find_vertices(vt, realm=realm, order_by="seq")
-        assert [v.payload["seq"] for v in no_where_text] == [-5, 0, 1, 10, 11, 2]
+        assert [v.payload["seq"] for v in no_where_text if v.payload["seq"] > 0] == [1, 10, 11, 2]
         assert text_ordered  # sanity check
 
         # With order_by_numeric=True and NO where predicate: true numeric order.

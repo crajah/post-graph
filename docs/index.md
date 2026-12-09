@@ -1,14 +1,14 @@
 ---
 layout: default
-title: "Introducing post-graph: A Graph Database That Is Just PostgreSQL"
-description: "Multi-tenant realms, audit history, pgvector search and filtered traversal — as ordinary tables you own, not an engine you operate."
+title: "post-graph (v1.22.0): A Graph Database That Is Just PostgreSQL"
+description: "Multi-tenant realms, audit history, pgvector search, Continuous-Time Signals, Outcome Value Ledger, and Discrete Factor Graphs with Belief Propagation in ordinary PostgreSQL tables."
 ---
 
-# Introducing post-graph: A Graph Database That Is Just PostgreSQL
+# post-graph (`v1.22.0`): A Graph Database That Is Just PostgreSQL
 
-### Multi-tenant realms, audit history, pgvector search and filtered traversal — as ordinary tables you own, not an engine you operate
+### Multi-tenant realms, audit history, `pgvector` search, Continuous-Time Signals, Outcome Value Ledger, and Discrete Factor Graphs (PGM) in ordinary PostgreSQL tables
 
-**[GitHub](https://github.com/crajah/post-graph)** · **[PyPI](https://pypi.org/project/post-graph/)** · `pip install post-graph` · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph)** · **[PyPI (`v1.22.0`)](https://pypi.org/project/post-graph/)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher Subset](cypher.html)** · `pip install post-graph` · Apache 2.0
 
 ---
 
@@ -19,9 +19,14 @@ pip install post-graph
 createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 ```
 
-That is the whole installation. No server to run, no extension to compile, no second datastore to back up — the graph is ordinary tables in the PostgreSQL you already have. Ten runnable examples live in [`examples/`](https://github.com/crajah/post-graph/tree/main/examples), none of which need an LLM or any service beyond your database.
+That is the whole installation. No server to run, no extension to compile, no second datastore to back up: the graph is ordinary tables in the PostgreSQL you already have. Ten runnable examples live in [`examples/`](https://github.com/crajah/post-graph/tree/main/examples), none of which need an LLM or any service beyond your database.
 
-**[Read the code](https://github.com/crajah/post-graph)** · **[Ten examples](https://github.com/crajah/post-graph/tree/main/examples)** · **[Cypher subset](https://crajah.github.io/post-graph/cypher.html)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · Apache 2.0
+**What's new in `v1.19` to `v1.22` (all strictly opt-in, zero overhead when disabled, full `AsyncPostGraph` + `SQLAlchemyPostGraph` parity):**
+- **Discrete Factor Graphs & Belief Propagation (`v1.22.0`):** Pure-Python log-domain damped Loopy BP (zero NumPy required; `< 1e-10` vs. brute-force exactness, `11.67 ms` median on 150 vars / 180 factors, `1.04 s` on 20k vars), linear `O(m)` `AtMostOneMutexFactor`, Dawid-Skene `SourceReliabilityFactor`, `NoisyOrFactor`, pluggable `Factor` registration, and PostgreSQL belief persistence (`enable_pgm=True`). See **[Factor Graphs & PGM Guide](pgm.html)**.
+- **Outcome Value Ledger & Credit Backpropagation (`v1.21.0`):** Append-only `outcome_events` ledger scoped by `(realm, space)`, continuous-time EWMA realized value with hierarchical context smoothing, scale adapters (`signed`, `unit`, `stars5`), `search_similar_with_realized_value`, calibration stats (`MAE`, `RMSE`, early vs. late MAE), and attribution-weighted prediction-error credit backpropagation (`enable_value_learning=True`). See **[Outcome Value Ledger Guide](value-learning.html)**.
+- **Continuous-Time Decaying Signals (`v1.19.0` to `v1.20.0`):** Bounded `[-1, 1]` exponentially decaying JSONB `signals`, persistent `SignalSpec` channels, bi-temporal/hub-safe ripple propagation, plus `order_by_numeric`, nested `#>>` JSONB paths, and atomic `unset_keys`.
+
+**[Read the code](https://github.com/crajah/post-graph)** · **[Ten examples](https://github.com/crajah/post-graph/tree/main/examples)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher subset](cypher.html)** · Apache 2.0
 
 ---
 
@@ -68,6 +73,9 @@ There is also a practical constraint worth checking before adopting. AGE is an e
 | Shadow audit log of every mutation | enterprise | ❌ | ✅ |
 | Append-only history per element | ❌ | ❌ | ✅ |
 | Schema-per-tenant isolation | enterprise | per graph | ✅ |
+| Continuous-Time Decaying Signals & ripple (`v1.19`) | ❌ | ❌ | ✅ |
+| Outcome Value Ledger & credit backprop (`v1.21`) | ❌ | ❌ | ✅ |
+| Discrete Factor Graphs & Loopy BP (`v1.22`, zero NumPy) | ❌ | ❌ | ✅ |
 | Works without installing an extension of its own | n/a | ❌ | ✅ |
 
 ## What the tables actually look like
@@ -267,6 +275,40 @@ Three strictly opt-in primitives extend `post-graph` beyond static edges while p
 - **Outcome Value Ledger & Credit Backpropagation (`1.21`):** Opt-in (`enable_value_learning=True`) append-only `outcome_events` ledger scoped by `(realm, space)`, time-decayed EWMA realized value with hierarchical context smoothing, scale adapters (`signed`, `unit`, `stars5`), `search_similar_with_realized_value`, chronological calibration stats (`MAE`, `RMSE`, early vs. late learning curves), and atomic prediction-error credit backpropagation over Signals (`propagate=False`, `exclude_ids`, `baseline_spillover`). See **[Outcome Value Ledger Guide](value-learning.html)**.
 - **Discrete Factor Graphs & Belief Propagation (`1.22`):** Opt-in (`enable_pgm=True`) pure-Python log-domain damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` exactness vs. brute force, 11.67 ms median for 150 variables / 180 factors, 1.04 s for 20,000 variables) featuring linear `O(m)` `AtMostOneMutexFactor`, Dawid-Skene `SourceReliabilityFactor`, `NoisyOrFactor`, `PairwiseFactor`, `UnaryPotentialFactor`, pluggable `Factor` registration, and PostgreSQL persistence (`_pg_pgm_variables`, `_pg_pgm_factors`, `_pg_pgm_beliefs`, `get_most_uncertain_variables`, and generic batch `get_edges_for_vertices`). See **[Factor Graphs & PGM Guide](pgm.html)**.
 
+```python
+from post_graph import (
+    AsyncPostGraph, AtMostOneMutexFactor, AttributionContributor,
+    FactorGraph, FactorVariable, SourceReliabilityFactor,
+)
+
+pg = AsyncPostGraph(
+    dsn="postgresql://localhost/mydb",
+    schema_per_realm=True,
+    enable_value_learning=True,
+    enable_pgm=True,
+)
+await pg.connect()
+
+# 1. Record a realized outcome and backpropagate prediction-error credit (v1.21)
+receipt = await pg.record_outcome_event(
+    "acme", "items", item_id, actual_value=5.0, scale="stars5",
+    predicted_value=0.2, context="quick_solo_lunch",
+    attribution=[AttributionContributor(table="sources", id=src_id, share=0.6)],
+)
+
+# 2. Solve a discrete Factor Graph via pure-Python Loopy BP and persist beliefs (v1.22)
+fg = FactorGraph()
+bins, vals = ("0.1", "0.3", "0.5", "0.7", "0.9"), (0.1, 0.3, 0.5, 0.7, 0.9)
+fg.add_variable(FactorVariable("src:a", domain=bins, domain_values=vals, kind="source"))
+fg.add_variable(FactorVariable("fact:1", domain_values=(0.0, 1.0)))
+fg.add_variable(FactorVariable("fact:2", domain_values=(0.0, 1.0)))
+fg.add_factor(SourceReliabilityFactor("src:a", "fact:1", confidence=0.9))
+fg.add_factor(AtMostOneMutexFactor(["fact:1", "fact:2"], epsilon=0.01))
+
+report = await pg.solve_and_persist_beliefs("acme", fg, space="production")
+uncertain = await pg.get_most_uncertain_variables("acme", space="production", limit=10)
+```
+
 ## A Cypher subset, measured rather than claimed
 
 ```python
@@ -310,7 +352,7 @@ pip install post-graph
 createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 ```
 
-`post-graph` is Apache 2.0 licensed and on PyPI. It is also the storage layer beneath **[post-graph-rag](https://github.com/crajah/post-graph-rag)** ([write-up](https://crajah.github.io/post-graph-rag/)) and its MCP memory server **[post-graph-rag-mcp](https://crajah.github.io/post-graph-rag/mcp.html)** (one-command setup for Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI) — a Graph RAG stack that leans on every feature described here: the vector columns for retrieval, the composite keys for tenancy, the audit history for re-indexing, and the filtered traversal for multi-hop question answering over corpora whose facts change.
+`post-graph` (`v1.22.0`) is Apache 2.0 licensed and on PyPI. It is also the storage layer beneath **[post-graph-rag](https://github.com/crajah/post-graph-rag)** (`v1.29.0`, [write-up](https://crajah.github.io/post-graph-rag/)) and its 28-tool MCP memory server **[post-graph-rag-mcp](https://crajah.github.io/post-graph-rag/mcp.html)** (`v0.3.0`, one-command setup for Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI): a Graph RAG stack that leans on every feature described here, including vector columns for retrieval, composite keys for tenancy, audit history for re-indexing, Continuous-Time Signals, the Outcome Value Ledger, and Discrete Factor Graphs with Loopy Belief Propagation.
 
 The paper covering the combined architecture and its evaluation is at [arXiv:2608.24921](https://arxiv.org/abs/2608.24921).
 

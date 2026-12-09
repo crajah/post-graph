@@ -66,11 +66,13 @@ class SQLAlchemyPostGraph(SharedLogic):
         engine_or_connection: Union[AsyncEngine, AsyncConnection],
         schema_per_realm: bool = False,
         *,
+        enable_value_learning: bool = False,
         on_wire_bytes: Optional[WireBytesCallback] = None,
         track_wire_bytes: bool = False,
     ):
         self.engine_or_connection = engine_or_connection
         self.schema_per_realm = schema_per_realm
+        self.enable_value_learning = bool(enable_value_learning)
         self._schema_cache = {}
         self._promoted_cache = {}
         self._pg_supports_json_table: Optional[bool] = None
@@ -98,6 +100,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         pool_recycle: int = 1800,
         pool_pre_ping: bool = True,
         *,
+        enable_value_learning: bool = False,
         on_wire_bytes: Optional[WireBytesCallback] = None,
         track_wire_bytes: bool = False,
         **engine_kwargs,
@@ -121,6 +124,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         return cls(
             engine,
             schema_per_realm=schema_per_realm,
+            enable_value_learning=enable_value_learning,
             on_wire_bytes=on_wire_bytes,
             track_wire_bytes=track_wire_bytes,
         )
@@ -964,6 +968,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         scoped = SQLAlchemyPostGraph(
             conn,
             schema_per_realm=self.schema_per_realm,
+            enable_value_learning=self.enable_value_learning,
             on_wire_bytes=cb,
             track_wire_bytes=self._track_wire_bytes,
         )
@@ -1056,6 +1061,7 @@ class SQLAlchemyPostGraph(SharedLogic):
         scoped = SQLAlchemyPostGraph(
             conn,
             schema_per_realm=self.schema_per_realm,
+            enable_value_learning=self.enable_value_learning,
             on_wire_bytes=cb,
             track_wire_bytes=self._track_wire_bytes,
         )

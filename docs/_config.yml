@@ -1,4 +1,4 @@
 theme: jekyll-theme-primer
 title: post-graph
-description: PostgreSQL property graph library (v1.22.0): realms, audit history, pgvector, Continuous-Time Signals, Outcome Value Ledger, and Discrete Factor Graphs (PGM)
+description: "PostgreSQL property graph library (v1.22.0): realms, audit history, pgvector, Continuous-Time Signals, Outcome Value Ledger, and Discrete Factor Graphs (PGM)"
 show_downloads: false

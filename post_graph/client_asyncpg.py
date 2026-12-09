@@ -75,6 +75,7 @@ class AsyncPostGraph(SharedLogic):
         pool_max_inactive_connection_lifetime: float = 300.0,
         *,
         enable_value_learning: bool = False,
+        enable_pgm: bool = False,
         on_wire_bytes: Optional[WireBytesCallback] = None,
         track_wire_bytes: bool = False,
         **conn_kwargs,
@@ -83,6 +84,7 @@ class AsyncPostGraph(SharedLogic):
         self.dsn = dsn
         self.schema_per_realm = schema_per_realm
         self.enable_value_learning = bool(enable_value_learning)
+        self.enable_pgm = bool(enable_pgm)
         self.conn_kwargs = conn_kwargs
         self._pool_config = {
             "min_size": pool_min_size,
@@ -93,6 +95,7 @@ class AsyncPostGraph(SharedLogic):
         self._pool = None
         self._schema_cache = {}
         self._promoted_cache = {}
+        self._pgm_tables_ready = set()
         self._pg_supports_json_table: Optional[bool] = None
         self._on_wire_bytes: Optional[WireBytesCallback] = validate_wire_bytes_callback(
             on_wire_bytes
@@ -992,6 +995,7 @@ class AsyncPostGraph(SharedLogic):
                 connection_or_pool=conn,
                 schema_per_realm=self.schema_per_realm,
                 enable_value_learning=self.enable_value_learning,
+                enable_pgm=self.enable_pgm,
                 on_wire_bytes=cb,
                 track_wire_bytes=self._track_wire_bytes,
             )
@@ -1000,6 +1004,7 @@ class AsyncPostGraph(SharedLogic):
             scoped._promoted_cache = self._promoted_cache
             scoped._column_cache = self._col_cache_dict()
             scoped._signal_specs = self._signal_specs_dict()
+            scoped._pgm_tables_ready = self._pgm_ready_set()
             scoped._pg_supports_json_table = self._pg_supports_json_table
             framing_tx = 0
             framing_rx = 0
@@ -1113,6 +1118,7 @@ class AsyncPostGraph(SharedLogic):
                 connection_or_pool=conn,
                 schema_per_realm=self.schema_per_realm,
                 enable_value_learning=self.enable_value_learning,
+                enable_pgm=self.enable_pgm,
                 on_wire_bytes=cb,
                 track_wire_bytes=self._track_wire_bytes,
             )
@@ -1120,6 +1126,7 @@ class AsyncPostGraph(SharedLogic):
             scoped._promoted_cache = self._promoted_cache
             scoped._column_cache = self._col_cache_dict()
             scoped._signal_specs = self._signal_specs_dict()
+            scoped._pgm_tables_ready = self._pgm_ready_set()
             scoped._pg_supports_json_table = self._pg_supports_json_table
             framing_tx = 0
             framing_rx = 0
@@ -1353,6 +1360,7 @@ class AsyncPostGraph(SharedLogic):
         for cache in (self._schema_cache, self._promoted_cache, self._col_cache_dict()):
             for key in [k for k in cache if isinstance(k, tuple) and k and k[0] == realm]:
                 cache.pop(key, None)
+        self._pgm_ready_set().discard((True, realm))
         return existed
 
     async def tables_containing_text(

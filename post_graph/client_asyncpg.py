@@ -74,6 +74,7 @@ class AsyncPostGraph(SharedLogic):
         pool_max_queries: int = 50000,
         pool_max_inactive_connection_lifetime: float = 300.0,
         *,
+        enable_value_learning: bool = False,
         on_wire_bytes: Optional[WireBytesCallback] = None,
         track_wire_bytes: bool = False,
         **conn_kwargs,
@@ -81,6 +82,7 @@ class AsyncPostGraph(SharedLogic):
         self.connection = connection_or_pool
         self.dsn = dsn
         self.schema_per_realm = schema_per_realm
+        self.enable_value_learning = bool(enable_value_learning)
         self.conn_kwargs = conn_kwargs
         self._pool_config = {
             "min_size": pool_min_size,
@@ -989,6 +991,7 @@ class AsyncPostGraph(SharedLogic):
             scoped = AsyncPostGraph(
                 connection_or_pool=conn,
                 schema_per_realm=self.schema_per_realm,
+                enable_value_learning=self.enable_value_learning,
                 on_wire_bytes=cb,
                 track_wire_bytes=self._track_wire_bytes,
             )
@@ -1109,6 +1112,7 @@ class AsyncPostGraph(SharedLogic):
             scoped = AsyncPostGraph(
                 connection_or_pool=conn,
                 schema_per_realm=self.schema_per_realm,
+                enable_value_learning=self.enable_value_learning,
                 on_wire_bytes=cb,
                 track_wire_bytes=self._track_wire_bytes,
             )

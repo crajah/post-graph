@@ -19,6 +19,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from post_graph._signals_engine import SignalsMixin
+from post_graph._value_engine import ValueMixin
 from post_graph.errors import PostGraphError, ReservedSpaceError, UniqueConstraintError
 from post_graph.models import ABSENT, JSON_NULL
 
@@ -71,7 +72,7 @@ MAX_IDENTIFIER_BYTES = 63
 _IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
-class SharedLogic(SignalsMixin):
+class SharedLogic(SignalsMixin, ValueMixin):
     """Mixin of the rules both clients follow."""
 
     MAX_IDENTIFIER_BYTES = MAX_IDENTIFIER_BYTES

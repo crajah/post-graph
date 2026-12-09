@@ -21,7 +21,7 @@ createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 
 That is the whole installation. No server to run, no extension to compile, no second datastore to back up — the graph is ordinary tables in the PostgreSQL you already have. Ten runnable examples live in [`examples/`](https://github.com/crajah/post-graph/tree/main/examples), none of which need an LLM or any service beyond your database.
 
-**[Read the code](https://github.com/crajah/post-graph)** · **[Ten examples](https://github.com/crajah/post-graph/tree/main/examples)** · **[Cypher subset](https://crajah.github.io/post-graph/cypher.html)** · Apache 2.0
+**[Read the code](https://github.com/crajah/post-graph)** · **[Ten examples](https://github.com/crajah/post-graph/tree/main/examples)** · **[Cypher subset](https://crajah.github.io/post-graph/cypher.html)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · Apache 2.0
 
 ---
 
@@ -258,6 +258,14 @@ Everything above covers the core graph model. Later releases added the operation
 - **Optimistic concurrency & transactions:** `expected_updated_at` on `update_vertex` / `upsert_vertex` raises `ConcurrentModificationError` on lost races; `client.transaction(user_id=...)` groups multi-step writes atomically while preserving audit attribution (`CommitFailedError` / `NestedTransactionError`).
 - **Duck-typed pools & fleet ops:** `AsyncPostGraph(connection_or_pool=...)` drives any wrapper exposing `acquire()` (the safe shape for per-tenant `SET LOCAL ROLE` behind PgBouncer in transaction mode); `ensure_database`, `reassign_owned_to`, `execute_outside_transaction`, `list_realms`, `drop_realm`, `purge_record_audit`, and `tables_containing_text` cover provisioning, ownership repair, maintenance, and erasure verification.
 - **PostgreSQL 16 & 18 verified in CI:** every generated column explicitly specifies `STORED` (avoiding PostgreSQL 18's `VIRTUAL` default, which cannot be indexed) and is asserted against `pg_attribute`.
+
+## Living graph primitives (`1.19` to `1.22`)
+
+Three strictly opt-in primitives extend `post-graph` beyond static edges while preserving zero schema changes and zero query overhead when disabled, with full `AsyncPostGraph` and `SQLAlchemyPostGraph` parity:
+
+- **Continuous-Time Signals (`1.19`):** Bounded (`[-1, 1]`) exponentially decaying `signals` JSONB channels with persistent `SignalSpec` definitions, atomic SQL updates, and bi-temporal, hub-safe ripple propagation.
+- **Outcome Value Ledger & Credit Backpropagation (`1.21`):** Opt-in (`enable_value_learning=True`) append-only `outcome_events` ledger scoped by `(realm, space)`, time-decayed EWMA realized value with hierarchical context smoothing, scale adapters (`signed`, `unit`, `stars5`), `search_similar_with_realized_value`, chronological calibration stats (`MAE`, `RMSE`, early vs. late learning curves), and atomic prediction-error credit backpropagation over Signals (`propagate=False`, `exclude_ids`, `baseline_spillover`). See **[Outcome Value Ledger Guide](value-learning.html)**.
+- **Discrete Factor Graphs & Belief Propagation (`1.22`):** Opt-in (`enable_pgm=True`) pure-Python log-domain damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` exactness vs. brute force, 11.67 ms median for 150 variables / 180 factors, 1.04 s for 20,000 variables) featuring linear `O(m)` `AtMostOneMutexFactor`, Dawid-Skene `SourceReliabilityFactor`, `NoisyOrFactor`, `PairwiseFactor`, `UnaryPotentialFactor`, pluggable `Factor` registration, and PostgreSQL persistence (`_pg_pgm_variables`, `_pg_pgm_factors`, `_pg_pgm_beliefs`, `get_most_uncertain_variables`, and generic batch `get_edges_for_vertices`). See **[Factor Graphs & PGM Guide](pgm.html)**.
 
 ## A Cypher subset, measured rather than claimed
 

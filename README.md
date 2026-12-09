@@ -134,9 +134,15 @@ Every one was executed against a live database before being committed.
   - A documented Cypher subset over the same tables: a label is a vertex table, a relationship type is a `relation_type` value, a property is a payload key.
   - Reads compile to a single SQL statement; writes run through the client's own methods, in one transaction, so audit tables and triggers behave and a failed query leaves nothing behind.
   - Conformance is measured against the openCypher TCK rather than asserted. See [docs/cypher.md](docs/cypher.md).
+- **Continuous-Time Decaying Signals (`v1.19.0`)**:
+  - Opt-in `signals` JSONB columns with bounded (`[-1, 1]`) exponential decay (`tanh`, `softsign`, `clamp`), persistent `SignalSpec` channels, atomic SQL updates, and bi-temporal/hub-safe ripple propagation.
+- **Opt-In Outcome Value Ledger & Credit Backpropagation (`v1.21.0`)**:
+  - Append-only `outcome_events` ledger scoped by `(realm, space)` (`enable_value_learning=True`), time-decayed EWMA realized value with hierarchical context smoothing, scale adapters (`signed`, `unit`, `stars5`), chronological calibration stats (`MAE`, `RMSE`, `early_mae` vs. `late_mae`), `search_similar_with_realized_value`, and attribution-weighted prediction-error credit backpropagation over Signals (`propagate=False`, deadlock-safe locking, `exclude_ids`). See [docs/value-learning.md](docs/value-learning.md).
+- **Opt-In Discrete Factor Graphs & Belief Propagation (`v1.22.0`)**:
+  - Pure-Python log-domain damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` vs. brute-force exactness on trees/chains, 11.67 ms median on 150 variables / 180 factors, 1.04 s on 20,000 variables) with linear `O(m)` `AtMostOneMutexFactor`, Dawid-Skene `SourceReliabilityFactor`, `NoisyOrFactor`, `PairwiseFactor`, `UnaryPotentialFactor`, pluggable custom `Factor` registration, and PostgreSQL belief persistence (`enable_pgm=True` -> `_pg_pgm_variables`, `_pg_pgm_factors`, `_pg_pgm_beliefs`, plus `get_most_uncertain_variables` and `get_edges_for_vertices`). See [docs/pgm.md](docs/pgm.md).
 - **Multiple Async Client Drivers**:
   - High-speed `asyncpg` client (`AsyncPostGraph`).
-  - `SQLAlchemy` v2.0 async client (`SQLAlchemyPostGraph`).
+  - `SQLAlchemy` v2.0 async client (`SQLAlchemyPostGraph`) with full parity across core graph, Signals, Value Learning, and PGM APIs.
 
 ---
 
@@ -1110,6 +1116,60 @@ The subset is bounded and every boundary raises rather than being approximated;
 Conformance is measured against the openCypher TCK rather than asserted. See
 [docs/cypher.md](docs/cypher.md) for what is supported and the current numbers,
 and [`examples/07_opencypher.py`](examples/07_opencypher.py) for a runnable tour.
+
+---
+
+### Opt-In Outcome Value Ledger & Credit Backpropagation (`v1.21.0`)
+
+Enable `enable_value_learning=True` on `AsyncPostGraph` or `SQLAlchemyPostGraph` to record realized outcomes in an append-only `outcome_events` table, evaluate time-decayed EWMA realized values, and backpropagate attribution-weighted prediction-error credit over Signals (zero extra tables or queries when disabled):
+
+```python
+from post_graph import AsyncPostGraph, AttributionContributor
+
+client = AsyncPostGraph(dsn="postgresql://localhost:5432/postgres", enable_value_learning=True)
+await client.connect()
+await client.create_outcome_events_table(realm="acme")
+
+receipt = await client.record_outcome_event(
+    "acme", "items", item_id,
+    actual_value=5.0, scale="stars5",
+    predicted_value=0.2,
+    context="quick_solo_lunch",
+    attribution=[AttributionContributor(table="sources", id=source_id, share=0.6, role="recommender")],
+)
+realized = await client.get_realized_value("acme", "items", item_id, context="quick_solo_lunch")
+stats = await client.get_value_calibration_stats("acme", context="quick_solo_lunch")
+```
+
+See [docs/value-learning.md](docs/value-learning.md) for scale adapters, batch reads, `search_similar_with_realized_value`, and calibration metrics.
+
+---
+
+### Opt-In Discrete Factor Graphs & Belief Propagation (`v1.22.0`)
+
+Enable `enable_pgm=True` on `AsyncPostGraph` or `SQLAlchemyPostGraph` to build, solve, and persist discrete factor graphs in PostgreSQL with pure-Python damped Loopy Belief Propagation (zero NumPy required, zero extra tables or queries when disabled):
+
+```python
+from post_graph import (
+    AsyncPostGraph, AtMostOneMutexFactor, FactorGraph, FactorVariable, SourceReliabilityFactor,
+)
+
+client = AsyncPostGraph(dsn="postgresql://localhost:5432/postgres", enable_pgm=True)
+await client.connect()
+
+fg = FactorGraph()
+bins, vals = ("0.1", "0.3", "0.5", "0.7", "0.9"), (0.1, 0.3, 0.5, 0.7, 0.9)
+fg.add_variable(FactorVariable("src:a", domain=bins, domain_values=vals, kind="source"))
+fg.add_variable(FactorVariable("fact:1", domain_values=(0.0, 1.0)))
+fg.add_variable(FactorVariable("fact:2", domain_values=(0.0, 1.0)))
+fg.add_factor(SourceReliabilityFactor("src:a", "fact:1", confidence=0.9))
+fg.add_factor(AtMostOneMutexFactor(["fact:1", "fact:2"], epsilon=0.01))
+
+report = await client.solve_and_persist_beliefs("acme", fg, space="production")
+uncertain = await client.get_most_uncertain_variables("acme", space="production", limit=10)
+```
+
+See [docs/pgm.md](docs/pgm.md) for all built-in factors (`UnaryPotentialFactor`, `PairwiseFactor`, `AtMostOneMutexFactor`, `SourceReliabilityFactor`, `NoisyOrFactor`), custom `Factor` registration, exactness benchmarks, and persistence tables.
 
 ---
 

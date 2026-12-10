@@ -25,6 +25,7 @@ from post_graph.errors import PostGraphError, VertexNotFoundError
 from post_graph.models import Edge, Vertex
 from post_graph.signals import (
     RipplePolicy,
+    decay_factor,
     decode_signals,
     evaluate_signal_channel,
     inverse_squash,
@@ -750,6 +751,7 @@ class ValueMixin:
         context: Optional[str] = None,
         half_life_seconds: Optional[float] = DEFAULT_VALUE_HALF_LIFE_SECONDS,
         prior_strength: float = DEFAULT_VALUE_PRIOR_STRENGTH,
+        prior_mean: float = 0.0,
         space: Optional[str] = None,
         now: Optional[datetime] = None,
         table_name: str = DEFAULT_OUTCOME_EVENTS_TABLE,
@@ -761,6 +763,7 @@ class ValueMixin:
         eff_ctx = normalize_value_context(context)
         eff_hl = validate_half_life(half_life_seconds)
         eff_prior = validate_prior_strength(prior_strength)
+        eff_pm = validate_signed_value(prior_mean, name="prior_mean")
         eff_space = str(space).strip() if (space is not None and str(space).strip()) else "default"
         ts_now = utc_now(now)
 
@@ -773,6 +776,7 @@ class ValueMixin:
                     context=eff_ctx,
                     half_life_seconds=eff_hl,
                     prior_strength=eff_prior,
+                    prior_mean=eff_pm,
                     now=ts_now,
                 )
             grouped = await self._fetch_target_outcome_events(
@@ -791,6 +795,7 @@ class ValueMixin:
                 context=eff_ctx,
                 half_life_seconds=eff_hl,
                 prior_strength=eff_prior,
+                prior_mean=eff_pm,
                 now=ts_now,
             )
 
@@ -805,6 +810,7 @@ class ValueMixin:
         context: Optional[str] = None,
         half_life_seconds: Optional[float] = DEFAULT_VALUE_HALF_LIFE_SECONDS,
         prior_strength: float = DEFAULT_VALUE_PRIOR_STRENGTH,
+        prior_mean: float = 0.0,
         space: Optional[str] = None,
         now: Optional[datetime] = None,
         table_name: str = DEFAULT_OUTCOME_EVENTS_TABLE,
@@ -818,6 +824,7 @@ class ValueMixin:
         eff_ctx = normalize_value_context(context)
         eff_hl = validate_half_life(half_life_seconds)
         eff_prior = validate_prior_strength(prior_strength)
+        eff_pm = validate_signed_value(prior_mean, name="prior_mean")
         eff_space = str(space).strip() if (space is not None and str(space).strip()) else "default"
         ts_now = utc_now(now)
 
@@ -831,6 +838,7 @@ class ValueMixin:
                         context=eff_ctx,
                         half_life_seconds=eff_hl,
                         prior_strength=eff_prior,
+                        prior_mean=eff_pm,
                         now=ts_now,
                     )
                     for tid in clean_ids
@@ -852,12 +860,95 @@ class ValueMixin:
                     context=eff_ctx,
                     half_life_seconds=eff_hl,
                     prior_strength=eff_prior,
+                    prior_mean=eff_pm,
                     now=ts_now,
                 )
                 for tid in clean_ids
             }
 
         return await self._run_read(_op, op="get_realized_values_batch", realm=realm)
+
+    async def get_outcome_prior_mean(
+        self,
+        realm: str,
+        *,
+        context: Optional[str] = None,
+        space: Optional[str] = None,
+        half_life_seconds: Optional[float] = DEFAULT_VALUE_HALF_LIFE_SECONDS,
+        min_context_samples: int = 3,
+        as_of: Optional[datetime] = None,
+        table_name: str = DEFAULT_OUTCOME_EVENTS_TABLE,
+    ) -> Tuple[float, int]:
+        """Compute continuous-time decayed empirical-Bayes prior mean in ``(realm, space)``.
+
+        When *context* is provided and at least *min_context_samples* rows match
+        that context in ``(realm, space)``, returns ``(context_decayed_mean, count)``.
+        Otherwise falls back to the space-wide decayed mean across all outcome rows
+        in ``(realm, space)``. Returns ``(0.0, 0)`` when no rows exist or the
+        outcome ledger table has not been provisioned.
+        """
+        self._validate_identifier(table_name)
+        eff_ctx = normalize_value_context(context)
+        eff_hl = validate_half_life(half_life_seconds)
+        if (
+            isinstance(min_context_samples, bool)
+            or not isinstance(min_context_samples, int)
+            or min_context_samples < 1
+        ):
+            raise ValueError(
+                f"min_context_samples must be an integer >= 1, got {min_context_samples!r}."
+            )
+        eff_space = str(space).strip() if (space is not None and str(space).strip()) else "default"
+        ts_now = utc_now(as_of)
+
+        def _decayed_mean(sub_rows: Sequence[Dict[str, Any]]) -> Tuple[float, int]:
+            w_sum = 0.0
+            wy_sum = 0.0
+            for r in sub_rows:
+                raw_obs = r.get("observed_at")
+                obs_ts = utc_now(raw_obs) if isinstance(raw_obs, datetime) else ts_now
+                d = decay_factor(obs_ts, ts_now, eff_hl)
+                w_eff = float(r.get("weight", 1.0)) * d
+                if w_eff > 0.0:
+                    w_sum += w_eff
+                    wy_sum += w_eff * float(r["actual_value"])
+            if w_sum <= 0.0:
+                return 0.0, 0
+            mean_val = max(-1.0, min(1.0, wy_sum / w_sum))
+            return mean_val, len(sub_rows)
+
+        async def _op(conn):
+            if not await self._outcome_table_exists(conn, realm, table_name):
+                return 0.0, 0
+            table_ref = self._get_table_ref(table_name, realm)
+            clauses = ["realm = :realm"]
+            params: Dict[str, Any] = {"realm": realm}
+            if eff_space != "__all__":
+                clauses.append("space = :space")
+                params["space"] = eff_space
+            if as_of is not None:
+                clauses.append("observed_at <= CAST(:as_of AS timestamptz)")
+                params["as_of"] = ts_now
+
+            sql = f"""
+            SELECT context, actual_value, weight, observed_at
+            FROM {table_ref}
+            WHERE {' AND '.join(clauses)}
+            """
+            rows = await self._sig_fetch(conn, sql, params)
+            if not rows:
+                return 0.0, 0
+
+            if eff_ctx is not None:
+                ctx_rows = [
+                    r for r in rows if normalize_value_context(r.get("context")) == eff_ctx
+                ]
+                if len(ctx_rows) >= min_context_samples:
+                    return _decayed_mean(ctx_rows)
+
+            return _decayed_mean(rows)
+
+        return await self._run_read(_op, op="get_outcome_prior_mean", realm=realm)
 
     async def list_outcome_events(
         self,

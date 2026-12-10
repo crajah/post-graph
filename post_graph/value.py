@@ -448,12 +448,28 @@ def evaluate_ewma(
     *,
     half_life_seconds: Optional[float] = DEFAULT_VALUE_HALF_LIFE_SECONDS,
     now: Optional[datetime] = None,
+    prior_mean: float = 0.0,
+    prior_strength: Optional[float] = None,
 ) -> Tuple[Optional[float], float, float, int, Optional[datetime]]:
     """Compute exact time-decayed EWMA over *events* at *now*.
 
     Returns ``(mean_value, effective_sample_size, weighted_variance, count, last_observed_at)``.
+
+    When *prior_mean* is non-zero (or *prior_strength* is explicitly positive),
+    applies empirical-Bayes shrinkage toward *prior_mean*:
+    ``(prior_strength * prior_mean + weighted_sum) / (prior_strength + total_weight)``.
+    With default ``prior_mean=0.0`` and ``prior_strength=None``, no shrinkage is
+    applied so existing callers observe bit-for-bit identical results.
     """
     eff_hl = validate_half_life(half_life_seconds)
+    eff_pm = validate_signed_value(prior_mean, name="prior_mean")
+    if prior_strength is not None:
+        eff_ps = validate_prior_strength(prior_strength)
+    elif eff_pm != 0.0:
+        eff_ps = DEFAULT_VALUE_PRIOR_STRENGTH
+    else:
+        eff_ps = 0.0
+
     ts_now = utc_now(now)
     if not events:
         return None, 0.0, 0.0, 0, None
@@ -478,7 +494,11 @@ def evaluate_ewma(
     if n_eff <= 0.0:
         return None, 0.0, 0.0, count, last_obs
 
-    mean_val = sum(w * y for w, y in zip(weights_eff, values)) / n_eff
+    weighted_sum = sum(w * y for w, y in zip(weights_eff, values))
+    if eff_ps > 0.0:
+        mean_val = (eff_ps * eff_pm + weighted_sum) / (eff_ps + n_eff)
+    else:
+        mean_val = weighted_sum / n_eff
     mean_val = max(-1.0, min(1.0, mean_val))
     var = sum(w * ((y - mean_val) ** 2) for w, y in zip(weights_eff, values)) / n_eff
     var = max(0.0, min(1.0, var))
@@ -493,6 +513,7 @@ def evaluate_realized_value(
     context: Optional[str] = None,
     half_life_seconds: Optional[float] = DEFAULT_VALUE_HALF_LIFE_SECONDS,
     prior_strength: float = DEFAULT_VALUE_PRIOR_STRENGTH,
+    prior_mean: float = 0.0,
     now: Optional[datetime] = None,
 ) -> RealizedValue:
     """Evaluate realized value from *events* with optional hierarchical context smoothing.
@@ -502,15 +523,23 @@ def evaluate_realized_value(
     When *context* is set, computes EWMA over exact context events and smoothly
     shrinks toward the space baseline (``event.context is None``) when baseline
     observations exist, proportional to ``n_eff / (n_eff + prior_strength)``.
+    When *prior_mean* is non-zero, shrinks sparse EWMA estimates toward the
+    empirical-Bayes *prior_mean* using *prior_strength*.
     """
     eff_ctx = normalize_value_context(context)
     eff_hl = validate_half_life(half_life_seconds)
     eff_prior = validate_prior_strength(prior_strength)
+    eff_pm = validate_signed_value(prior_mean, name="prior_mean")
     ts_now = utc_now(now)
 
+    ewma_ps = eff_prior if eff_pm != 0.0 else 0.0
     baseline_events = [e for e in events if normalize_value_context(e.context) is None]
     base_val, base_neff, base_var, base_cnt, base_last = evaluate_ewma(
-        baseline_events, half_life_seconds=eff_hl, now=ts_now
+        baseline_events,
+        half_life_seconds=eff_hl,
+        now=ts_now,
+        prior_mean=eff_pm,
+        prior_strength=ewma_ps,
     )
 
     if eff_ctx is None:
@@ -536,7 +565,11 @@ def evaluate_realized_value(
 
     ctx_events = [e for e in events if normalize_value_context(e.context) == eff_ctx]
     ctx_val, ctx_neff, ctx_var, ctx_cnt, ctx_last = evaluate_ewma(
-        ctx_events, half_life_seconds=eff_hl, now=ts_now
+        ctx_events,
+        half_life_seconds=eff_hl,
+        now=ts_now,
+        prior_mean=0.0,
+        prior_strength=0.0,
     )
 
     last_obs = ctx_last
@@ -572,12 +605,17 @@ def evaluate_realized_value(
         )
 
     if ctx_val is not None:
+        if eff_pm != 0.0 and eff_prior > 0.0:
+            alpha_pm = ctx_neff / (ctx_neff + eff_prior)
+            shrunk_ctx = max(-1.0, min(1.0, alpha_pm * ctx_val + (1.0 - alpha_pm) * eff_pm))
+        else:
+            shrunk_ctx = ctx_val
         unc = _compute_uncertainty(ctx_neff, ctx_var)
         return RealizedValue(
             target_table=target_table,
             target_id=str(target_id),
             context=eff_ctx,
-            value=ctx_val,
+            value=shrunk_ctx,
             raw_context_value=ctx_val,
             baseline_value=None,
             observation_count=ctx_cnt,

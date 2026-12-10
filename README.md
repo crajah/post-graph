@@ -144,9 +144,11 @@ Every one was executed against a live database before being committed.
   - Pure-Python log-domain damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` vs. brute-force exactness on trees/chains, 11.67 ms median on 150 variables / 180 factors, 1.04 s on 20,000 variables) with linear `O(m)` `AtMostOneMutexFactor`, Dawid-Skene `SourceReliabilityFactor`, `NoisyOrFactor`, `PairwiseFactor`, `UnaryPotentialFactor`, pluggable custom `Factor` registration, and PostgreSQL belief persistence (`enable_pgm=True` -> `_pg_pgm_variables`, `_pg_pgm_factors`, `_pg_pgm_beliefs`, plus `get_most_uncertain_variables` and `get_edges_for_vertices`). See [docs/pgm.md](docs/pgm.md).
 - **Domain-Scoped Transferable Trust (`v1.23.0`)**:
   - Standalone pure-Python `DomainTransferGraph` and read-time `infer_domain_trust()` (`AsyncPostGraph` + `SQLAlchemyPostGraph` parity, zero new tables, zero write amplification): keeps baseline integrity (`signals["trust"]`) strictly orthogonal to domain competence (`signals["value_credit:<domain>"]`), enforces hard `disjoint_with` barriers with descendant inheritance before explicit overlaps, hierarchy decay, or embedding fallback, supports 2-hop asymmetric-negative endorsement walks, flags `high_stakes_unverified`, and damps empirical transfer factors on prediction misses (`baseline_spillover=0.0`). See [docs/domain-trust.md](docs/domain-trust.md).
+- **Bayesian Decision Layer & EVPI/VoI Active Verification (`v1.24.0`)**:
+  - Standalone pure-Python `post_graph.decision` (zero NumPy, zero DB driver dependencies, zero new tables): stakes-aware closed-form Expected Utility (`expected_utility_act()`), exact truncated-normal Expected Value of Perfect Information (`compute_evpi()`), three-way Bayes-optimal action selection (`evaluate_decision()` -> `ACT` / `VERIFY` / `ABSTAIN`), budget-constrained `plan_verifications()` ranked by net VoI, plus continuous-time empirical-Bayes `get_outcome_prior_mean()` and `prior_mean` shrinkage on the Outcome Value Ledger (`AsyncPostGraph` + `SQLAlchemyPostGraph` parity). See [docs/decision.md](docs/decision.md).
 - **Multiple Async Client Drivers**:
   - High-speed `asyncpg` client (`AsyncPostGraph`).
-  - `SQLAlchemy` v2.0 async client (`SQLAlchemyPostGraph`) with full parity across core graph, Signals, Value Learning, PGM, and Domain Trust APIs.
+  - `SQLAlchemy` v2.0 async client (`SQLAlchemyPostGraph`) with full parity across core graph, Signals, Value Learning, PGM, Domain Trust, and Decision Layer APIs.
 
 ---
 

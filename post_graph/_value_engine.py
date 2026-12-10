@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from post_graph._signals_engine import _parse_int_id, _parse_payload
+from post_graph.domain_trust import DomainTransferGraph, apply_empirical_damping_on_miss
 from post_graph.errors import PostGraphError, VertexNotFoundError
 from post_graph.models import Edge, Vertex
 from post_graph.signals import (
@@ -381,7 +382,7 @@ class ValueMixin:
         attribution: Optional[Sequence[Union[AttributionContributor, Dict[str, Any]]]] = None,
         backpropagate: bool = True,
         learning_rate: float = DEFAULT_VALUE_LEARNING_RATE,
-        baseline_spillover: float = DEFAULT_BASELINE_SPILLOVER,
+        baseline_spillover: Optional[float] = None,
         half_life_seconds: Optional[float] = DEFAULT_VALUE_HALF_LIFE_SECONDS,
         prior_strength: float = DEFAULT_VALUE_PRIOR_STRENGTH,
         squash: str = "tanh",
@@ -392,6 +393,9 @@ class ValueMixin:
         metadata: Optional[Dict[str, Any]] = None,
         table_name: str = DEFAULT_OUTCOME_EVENTS_TABLE,
         user_id: Optional[str] = None,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        transferred_from_domains: Optional[Sequence[str]] = None,
+        empirical_damping: float = 0.5,
     ) -> OutcomeReceipt:
         """Append an immutable outcome event and optionally backpropagate credit over Signals."""
         self._validate_identifier(target_table)
@@ -415,11 +419,19 @@ class ValueMixin:
         if not math.isfinite(lr) or lr < 0.0:
             raise ValueError(f"learning_rate must be finite and >= 0.0, got {learning_rate!r}.")
 
-        if isinstance(baseline_spillover, bool) or not isinstance(baseline_spillover, (int, float)):
+        # When domain_transfer_graph is active, default baseline_spillover to 0.0
+        # so errors update only value_credit:<target_domain> and never leak into
+        # global value_credit, source domains, or baseline integrity trust.
+        raw_spill = (
+            (0.0 if domain_transfer_graph is not None else DEFAULT_BASELINE_SPILLOVER)
+            if baseline_spillover is None
+            else baseline_spillover
+        )
+        if isinstance(raw_spill, bool) or not isinstance(raw_spill, (int, float)):
             raise ValueError(
                 f"baseline_spillover must be in [0.0, 1.0], got {baseline_spillover!r}."
             )
-        spill = float(baseline_spillover)
+        spill = float(raw_spill)
         if not math.isfinite(spill) or spill < 0.0 or spill > 1.0:
             raise ValueError(
                 f"baseline_spillover must be in [0.0, 1.0], got {baseline_spillover!r}."
@@ -711,7 +723,21 @@ class ValueMixin:
                 skipped_contributor_ids=skipped_ids,
             )
 
-        return await self._run_in_tx(_op, user_id, op="record_outcome_event", realm=realm)
+        receipt = await self._run_in_tx(_op, user_id, op="record_outcome_event", realm=realm)
+        if (
+            domain_transfer_graph is not None
+            and eff_ctx is not None
+            and transferred_from_domains
+        ):
+            apply_empirical_damping_on_miss(
+                domain_transfer_graph,
+                target_domain=eff_ctx,
+                source_domains=transferred_from_domains,
+                predicted_value=norm_predicted,
+                actual_value=norm_actual,
+                damping=empirical_damping,
+            )
+        return receipt
 
     # ------------------------------------------------------ read & audit APIs
 

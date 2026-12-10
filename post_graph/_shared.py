@@ -18,6 +18,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+from post_graph._domain_trust_engine import DomainTrustMixin
 from post_graph._pgm_engine import PGMMixin
 from post_graph._signals_engine import SignalsMixin
 from post_graph._value_engine import ValueMixin
@@ -73,7 +74,7 @@ MAX_IDENTIFIER_BYTES = 63
 _IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
-class SharedLogic(SignalsMixin, ValueMixin, PGMMixin):
+class SharedLogic(SignalsMixin, ValueMixin, PGMMixin, DomainTrustMixin):
     """Mixin of the rules both clients follow."""
 
     MAX_IDENTIFIER_BYTES = MAX_IDENTIFIER_BYTES

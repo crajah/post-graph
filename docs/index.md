@@ -1,14 +1,14 @@
 ---
 layout: default
-title: "post-graph (v1.22.0): A Graph Database That Is Just PostgreSQL"
-description: "Multi-tenant realms, audit history, pgvector search, Continuous-Time Signals, Outcome Value Ledger, and Discrete Factor Graphs with Belief Propagation in ordinary PostgreSQL tables."
+title: "post-graph (v1.23.0): A Graph Database That Is Just PostgreSQL"
+description: "Multi-tenant realms, audit history, pgvector search, Continuous-Time Signals, Outcome Value Ledger, Discrete Factor Graphs with Belief Propagation, and Domain-Scoped Transferable Trust in ordinary PostgreSQL tables."
 ---
 
-# post-graph (`v1.22.0`): A Graph Database That Is Just PostgreSQL
+# post-graph (`v1.23.0`): A Graph Database That Is Just PostgreSQL
 
-### Multi-tenant realms, audit history, `pgvector` search, Continuous-Time Signals, Outcome Value Ledger, and Discrete Factor Graphs (PGM) in ordinary PostgreSQL tables
+### Multi-tenant realms, audit history, `pgvector` search, Continuous-Time Signals, Outcome Value Ledger, Discrete Factor Graphs (PGM), and Domain-Scoped Transferable Trust in ordinary PostgreSQL tables
 
-**[GitHub](https://github.com/crajah/post-graph)** · **[PyPI (`v1.22.0`)](https://pypi.org/project/post-graph/)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher Subset](cypher.html)** · **[Paper 1 (arXiv:2608.24921)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · `pip install post-graph` · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph)** · **[PyPI (`v1.23.0`)](https://pypi.org/project/post-graph/)** · **[Domain Trust](domain-trust.html)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher Subset](cypher.html)** · **[Paper 1 (arXiv:2608.24921)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · `pip install post-graph` · Apache 2.0
 
 ---
 
@@ -21,12 +21,13 @@ createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 
 That is the whole installation. No server to run, no extension to compile, no second datastore to back up: the graph is ordinary tables in the PostgreSQL you already have. Ten runnable examples live in [`examples/`](https://github.com/crajah/post-graph/tree/main/examples), none of which need an LLM or any service beyond your database.
 
-**What's new in `v1.19` to `v1.22` (all strictly opt-in, zero overhead when disabled, full `AsyncPostGraph` + `SQLAlchemyPostGraph` parity):**
+**What's new in `v1.19` to `v1.23` (all strictly opt-in, zero overhead when disabled, full `AsyncPostGraph` + `SQLAlchemyPostGraph` parity):**
+- **Domain-Scoped Transferable Trust (`v1.23.0`):** Standalone pure-Python `DomainTransferGraph` and read-time `infer_domain_trust()` (zero new tables, zero write amplification): orthogonal integrity vs. domain competence, hard `disjoint_with` barriers with descendant inheritance, layered affinity resolution, 2-hop asymmetric-negative endorsement walks, `high_stakes_unverified` guards, and empirical damping on prediction misses. See **[Domain-Scoped Transferable Trust Guide](domain-trust.html)**.
 - **Discrete Factor Graphs & Belief Propagation (`v1.22.0`):** Pure-Python log-domain damped Loopy BP (zero NumPy required; `< 1e-10` vs. brute-force exactness, `11.67 ms` median on 150 vars / 180 factors, `1.04 s` on 20k vars), linear `O(m)` `AtMostOneMutexFactor`, Dawid-Skene `SourceReliabilityFactor`, `NoisyOrFactor`, pluggable `Factor` registration, and PostgreSQL belief persistence (`enable_pgm=True`). See **[Factor Graphs & PGM Guide](pgm.html)**.
 - **Outcome Value Ledger & Credit Backpropagation (`v1.21.0`):** Append-only `outcome_events` ledger scoped by `(realm, space)`, continuous-time EWMA realized value with hierarchical context smoothing, scale adapters (`signed`, `unit`, `stars5`), `search_similar_with_realized_value`, calibration stats (`MAE`, `RMSE`, early vs. late MAE), and attribution-weighted prediction-error credit backpropagation (`enable_value_learning=True`). See **[Outcome Value Ledger Guide](value-learning.html)**.
 - **Continuous-Time Decaying Signals (`v1.19.0` to `v1.20.0`):** Bounded `[-1, 1]` exponentially decaying JSONB `signals`, persistent `SignalSpec` channels, bi-temporal/hub-safe ripple propagation, plus `order_by_numeric`, nested `#>>` JSONB paths, and atomic `unset_keys`.
 
-**[Read the code](https://github.com/crajah/post-graph)** · **[Ten examples](https://github.com/crajah/post-graph/tree/main/examples)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher subset](cypher.html)** · Apache 2.0
+**[Read the code](https://github.com/crajah/post-graph)** · **[Ten examples](https://github.com/crajah/post-graph/tree/main/examples)** · **[Domain Trust](domain-trust.html)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher subset](cypher.html)** · Apache 2.0
 
 ---
 
@@ -76,6 +77,7 @@ There is also a practical constraint worth checking before adopting. AGE is an e
 | Continuous-Time Decaying Signals & ripple (`v1.19`) | ❌ | ❌ | ✅ |
 | Outcome Value Ledger & credit backprop (`v1.21`) | ❌ | ❌ | ✅ |
 | Discrete Factor Graphs & Loopy BP (`v1.22`, zero NumPy) | ❌ | ❌ | ✅ |
+| Domain-Scoped Transferable Trust (`v1.23`, zero new tables) | ❌ | ❌ | ✅ |
 | Works without installing an extension of its own | n/a | ❌ | ✅ |
 
 ## What the tables actually look like

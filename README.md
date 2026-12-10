@@ -142,9 +142,11 @@ Every one was executed against a live database before being committed.
   - Append-only `outcome_events` ledger scoped by `(realm, space)` (`enable_value_learning=True`), time-decayed EWMA realized value with hierarchical context smoothing, scale adapters (`signed`, `unit`, `stars5`), chronological calibration stats (`MAE`, `RMSE`, `early_mae` vs. `late_mae`), `search_similar_with_realized_value`, and attribution-weighted prediction-error credit backpropagation over Signals (`propagate=False`, deadlock-safe locking, `exclude_ids`). See [docs/value-learning.md](docs/value-learning.md).
 - **Opt-In Discrete Factor Graphs & Belief Propagation (`v1.22.0`)**:
   - Pure-Python log-domain damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` vs. brute-force exactness on trees/chains, 11.67 ms median on 150 variables / 180 factors, 1.04 s on 20,000 variables) with linear `O(m)` `AtMostOneMutexFactor`, Dawid-Skene `SourceReliabilityFactor`, `NoisyOrFactor`, `PairwiseFactor`, `UnaryPotentialFactor`, pluggable custom `Factor` registration, and PostgreSQL belief persistence (`enable_pgm=True` -> `_pg_pgm_variables`, `_pg_pgm_factors`, `_pg_pgm_beliefs`, plus `get_most_uncertain_variables` and `get_edges_for_vertices`). See [docs/pgm.md](docs/pgm.md).
+- **Domain-Scoped Transferable Trust (`v1.23.0`)**:
+  - Standalone pure-Python `DomainTransferGraph` and read-time `infer_domain_trust()` (`AsyncPostGraph` + `SQLAlchemyPostGraph` parity, zero new tables, zero write amplification): keeps baseline integrity (`signals["trust"]`) strictly orthogonal to domain competence (`signals["value_credit:<domain>"]`), enforces hard `disjoint_with` barriers with descendant inheritance before explicit overlaps, hierarchy decay, or embedding fallback, supports 2-hop asymmetric-negative endorsement walks, flags `high_stakes_unverified`, and damps empirical transfer factors on prediction misses (`baseline_spillover=0.0`). See [docs/domain-trust.md](docs/domain-trust.md).
 - **Multiple Async Client Drivers**:
   - High-speed `asyncpg` client (`AsyncPostGraph`).
-  - `SQLAlchemy` v2.0 async client (`SQLAlchemyPostGraph`) with full parity across core graph, Signals, Value Learning, and PGM APIs.
+  - `SQLAlchemy` v2.0 async client (`SQLAlchemyPostGraph`) with full parity across core graph, Signals, Value Learning, PGM, and Domain Trust APIs.
 
 ---
 

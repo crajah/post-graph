@@ -114,7 +114,7 @@ try:
 except ImportError:
     SQLAlchemyPostGraph = None
 
-__version__ = "1.22.0"
+__version__ = "1.23.0"
 
 __all__ = [
     "JSON_NULL",

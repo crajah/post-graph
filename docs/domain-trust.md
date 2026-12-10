@@ -80,7 +80,8 @@ async def main():
     # 3. Damp over-optimistic cross-domain transfer after a surprising miss
     apply_empirical_damping_on_miss(
         dtg,
-        reading=movie_trust,
+        target_domain="movies",
+        source_domains=["restaurants"],
         predicted_value=0.80,
         actual_value=-0.40,
     )

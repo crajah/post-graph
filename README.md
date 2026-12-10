@@ -5,6 +5,8 @@
 [![Python Versions](https://img.shields.io/pypi/pyversions/post-graph.svg)](https://pypi.org/project/post-graph/)
 [![PostgreSQL 16 | 18](https://img.shields.io/badge/PostgreSQL-16%20%7C%2018-blue.svg)](https://www.postgresql.org/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+[![arXiv Paper 1 (v4)](https://img.shields.io/badge/arXiv-2608.24921-b31b1b.svg)](https://arxiv.org/abs/2608.24921)
+[![arXiv Paper 2](https://img.shields.io/badge/arXiv-2612.14093-b31b1b.svg)](https://arxiv.org/abs/2612.14093)
 
 **PostgreSQL is already a graph database.** A property graph is two kinds of table — vertices with a JSONB payload, and edges with a from, a to and a type — and PostgreSQL already has the rest: recursive CTEs to walk it, triggers to audit it, schemas to isolate tenants, pgvector for embeddings. `post-graph` is the Python API over that.
 
@@ -1198,6 +1200,11 @@ Tests need PostgreSQL with `pgvector` and nothing else — no LLM, no API keys.
 The same is true of every example.
 
 ---
+
+## 📚 Research Papers
+
+- **Paper 1 (v4):** Chandan Rajah, *"post-graph-rag: A PostgreSQL-Native Bi-Temporal Graph RAG Engine with Temporal Grounding at Synthesis"*, [arXiv:2608.24921](https://arxiv.org/abs/2608.24921).
+- **Paper 2:** Chandan Rajah, *"Living, Governed Agent Memory in PostgreSQL (post-graph-rag): Continuous-Time Decaying Signals, Concept Overlays, and Self-Auditing Ontologies"*, [arXiv:2612.14093](https://arxiv.org/abs/2612.14093) (paired PostgreSQL 18 evaluations of Continuous-Time Signals, hub-safe ripple propagation, zero-`DELETE` tombstoning, and multi-tenant partitioning built on `post-graph`).
 
 ## 📄 License
 

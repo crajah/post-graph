@@ -8,7 +8,7 @@ description: "Multi-tenant realms, audit history, pgvector search, Continuous-Ti
 
 ### Multi-tenant realms, audit history, `pgvector` search, Continuous-Time Signals, Outcome Value Ledger, and Discrete Factor Graphs (PGM) in ordinary PostgreSQL tables
 
-**[GitHub](https://github.com/crajah/post-graph)** · **[PyPI (`v1.22.0`)](https://pypi.org/project/post-graph/)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher Subset](cypher.html)** · `pip install post-graph` · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph)** · **[PyPI (`v1.22.0`)](https://pypi.org/project/post-graph/)** · **[Outcome Value Ledger](value-learning.html)** · **[Factor Graphs & PGM](pgm.html)** · **[Cypher Subset](cypher.html)** · **[Paper 1 (arXiv:2608.24921)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · `pip install post-graph` · Apache 2.0
 
 ---
 
@@ -354,7 +354,7 @@ createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 
 `post-graph` (`v1.22.0`) is Apache 2.0 licensed and on PyPI. It is also the storage layer beneath **[post-graph-rag](https://github.com/crajah/post-graph-rag)** (`v1.29.0`, [write-up](https://crajah.github.io/post-graph-rag/)) and its 28-tool MCP memory server **[post-graph-rag-mcp](https://crajah.github.io/post-graph-rag/mcp.html)** (`v0.3.0`, one-command setup for Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI): a Graph RAG stack that leans on every feature described here, including vector columns for retrieval, composite keys for tenancy, audit history for re-indexing, Continuous-Time Signals, the Outcome Value Ledger, and Discrete Factor Graphs with Loopy Belief Propagation.
 
-The paper covering the combined architecture and its evaluation is at [arXiv:2608.24921](https://arxiv.org/abs/2608.24921).
+The two companion papers covering the combined architecture and its PostgreSQL 18 evaluations are at [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) (bi-temporal Graph RAG, v4) and [arXiv:2612.14093](https://arxiv.org/abs/2612.14093) (*Living, Governed Agent Memory in PostgreSQL*: Continuous-Time Signals, hub-safe retraction, Concept overlays, self-auditing ontologies, and zero-`DELETE` tombstoning).
 
 **GitHub:** https://github.com/crajah/post-graph · **PyPI:** `pip install post-graph`
 
